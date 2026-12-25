@@ -590,8 +590,19 @@ export const TuningInspector: React.FC<Props> = ({
               )}
 
               <div className="hint-box">
-                在電腦執行 <code>native/pc-local-relay/start_relay.bat</code> 後點擊連線，Google
-                AI Studio 預覽頁會直接以 60Hz 二進位封包寫入共享記憶體驅動 SteamVR！
+                <strong>Windows 本機一鍵連線：</strong>執行{' '}
+                <code>native/pc-local-relay/start_relay.bat</code> 會同時啟動{' '}
+                <code>ws://127.0.0.1:8765</code> 共享記憶體橋接與本機{' '}
+                <code>http://127.0.0.1:5173</code> 調試台。
+                {typeof window !== 'undefined' &&
+                  window.location.protocol === 'https:' &&
+                  bridgeStatus === 'disconnected' && (
+                    <div style={{ marginTop: 6, color: 'var(--accent-amber)' }}>
+                      提示：你目前在 HTTPS 雲端沙盒 (如 AI Studio 預覽框) 內，瀏覽器預設會攔截連往本機的未加密{' '}
+                      <code>ws://127.0.0.1</code>。在 AI Studio 改完參數同步 GitHub 後，直接打開本機{' '}
+                      <code>http://127.0.0.1:5173</code> 即可零阻擋直連 SteamVR！
+                    </div>
+                  )}
               </div>
             </div>
 
