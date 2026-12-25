@@ -1,0 +1,7 @@
+{
+  "name": "MediaPipe VR FBT & 31-Bone Hand Studio",
+  "description": "異質三鏡頭 (手機主鏡 + 手機超廣角 + Anker C300) MediaPipe 全身追蹤與仿 Apple Vision Pro 五指骨骼直通 (SteamVR 31-Bone) 即時調試台",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

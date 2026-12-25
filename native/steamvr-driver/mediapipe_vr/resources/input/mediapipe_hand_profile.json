@@ -1,0 +1,57 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "mediapipe_hand",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "mediapipe_vr",
+  "legacy_binding": "{mediapipe_vr}/input/legacy_bindings.json",
+  "input_bindingui_mode": "controller_handed",
+  "should_show_binding_errors": false,
+  "input_source": {
+    "/input/system": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [20, 20]
+    },
+    "/input/skeleton/left": {
+      "type": "skeleton",
+      "skeleton": "/skeleton/hand/left",
+      "side": "left",
+      "binding_image_point": [50, 50]
+    },
+    "/input/skeleton/right": {
+      "type": "skeleton",
+      "skeleton": "/skeleton/hand/right",
+      "side": "right",
+      "binding_image_point": [50, 50]
+    },
+    "/input/trigger": {
+      "type": "trigger",
+      "value": true,
+      "click": true,
+      "binding_image_point": [50, 30]
+    },
+    "/input/grip": {
+      "type": "trigger",
+      "value": true,
+      "binding_image_point": [50, 70]
+    },
+    "/input/a": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [60, 40]
+    },
+    "/input/b": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [60, 30]
+    },
+    "/input/thumbstick": {
+      "type": "joystick",
+      "binding_image_point": [40, 35]
+    },
+    "/pose/raw": {
+      "type": "pose",
+      "binding_image_point": [50, 50]
+    }
+  }
+}
