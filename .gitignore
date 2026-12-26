@@ -12,3 +12,6 @@ web-dist
 .gradle/
 *.apk
 native/android-dualcam-sender/app/src/main/assets/*.task
+
+native/pc-desktop-app/models/
+native/pc-desktop-app/build_info.py

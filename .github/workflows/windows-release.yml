@@ -1,4 +1,4 @@
-name: Build Windows EXE + SteamVR Driver + Android APK
+name: Build Native Windows App + SteamVR Driver + Signed Android APK
 
 on:
   push:
@@ -22,6 +22,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute version
+        id: ver
+        run: |
+          $base = (Get-Content VERSION -Raw).Trim()
+          $tag = "v$base-b$env:GITHUB_RUN_NUMBER"
+          echo "base=$base" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
       # ---------- 1. SteamVR driver DLL ----------
       - name: Fetch OpenVR SDK headers
         run: git clone --depth 1 https://github.com/ValveSoftware/openvr native/steamvr-driver/third_party/openvr
@@ -33,54 +41,77 @@ jobs:
           cmake --build build --config Release
           if (-not (Test-Path mediapipe_vr/bin/win64/driver_mediapipe_vr.dll)) { throw "driver DLL missing" }
 
-      # ---------- 2. Web tuning console ----------
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
+      # ---------- 2. Download MediaPipe .task models for PC native engine ----------
+      - name: Download MediaPipe PC models
+        run: |
+          New-Item -ItemType Directory -Force -Path native/pc-desktop-app/models | Out-Null
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" `
+            -OutFile "native/pc-desktop-app/models/hand_landmarker.task"
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" `
+            -OutFile "native/pc-desktop-app/models/pose_landmarker_lite.task"
 
-      # ---------- 3. One-file EXE (relay + local web console) ----------
+      # ---------- 3. Package Native Windows Desktop App (NO browser) ----------
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: PyInstaller
+      - name: PyInstaller Native Desktop App
         run: |
+          @"
+          BUILD_NUMBER = "$env:GITHUB_RUN_NUMBER"
+          GIT_SHA = "$($env:GITHUB_SHA.Substring(0,7))"
+          "@ | Set-Content -Encoding UTF8 native/pc-desktop-app/build_info.py
+
           python -m pip install --upgrade pip
-          pip install -r native/pc-local-relay/requirements.txt pyinstaller
-          pyinstaller --noconfirm --onefile --console `
+          pip install -r native/pc-desktop-app/requirements.txt pyinstaller
+          pyinstaller --noconfirm --onedir --windowed `
             --name MediaPipeVRStudio `
-            --collect-submodules websockets `
-            --add-data "web-dist;web-dist" `
-            native/pc-local-relay/relay_server.py
+            --paths native/pc-desktop-app `
+            --collect-all mediapipe `
+            --add-data "native/pc-desktop-app/models;models" `
+            --add-data "VERSION;." `
+            native/pc-desktop-app/main.py
 
-      - name: Self-test EXE
+      - name: Self-test Native Desktop EXE
         run: |
-          $p = Start-Process -FilePath dist/MediaPipeVRStudio.exe -ArgumentList '--selftest' -NoNewWindow -Wait -PassThru -RedirectStandardOutput selftest.log
-          Get-Content selftest.log
-          if ($p.ExitCode -ne 0 -or -not (Select-String -Path selftest.log -Pattern 'SELFTEST_OK' -Quiet)) { throw "EXE selftest failed" }
+          $log = Join-Path (Get-Location) "selftest_win.txt"
+          $p = Start-Process -FilePath dist/MediaPipeVRStudio/MediaPipeVRStudio.exe `
+            -ArgumentList "--selftest","--selftest-out=$log" -Wait -PassThru
+          if (-not (Test-Path $log)) { throw "selftest output missing (exit=$($p.ExitCode))" }
+          Get-Content $log
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $log -Pattern 'SELFTEST_OK' -Quiet)) { throw "EXE selftest failed" }
 
-      # ---------- 4. Package ----------
-      - name: Assemble zip
+      # ---------- 4. Assemble versioned zip ----------
+      - name: Assemble Windows release zip
         run: |
-          $out = "MediaPipeVRStudio-win64"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $out = "MediaPipeVRStudio-$tag-win64"
           New-Item -ItemType Directory $out | Out-Null
-          Copy-Item dist/MediaPipeVRStudio.exe $out/
+          Copy-Item -Recurse dist/MediaPipeVRStudio/* $out/
           Copy-Item -Recurse native/steamvr-driver/mediapipe_vr $out/mediapipe_vr
           Copy-Item native/steamvr-driver/scripts/install_driver.bat $out/
+          Copy-Item VERSION $out/
           Copy-Item README.md $out/
           Compress-Archive -Path "$out/*" -DestinationPath "$out.zip"
+          Get-Item "$out.zip" | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MediaPipeVRStudio-win64
-          path: MediaPipeVRStudio-win64.zip
+          name: windows-zip
+          path: MediaPipeVRStudio-*-win64.zip
 
   android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Compute version
+        id: ver
+        run: |
+          BASE=$(tr -d '[:space:]' < VERSION)
+          VCODE=$((10000 + GITHUB_RUN_NUMBER))
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "tag=v${BASE}-b${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "vcode=$VCODE" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v4
         with:
@@ -91,6 +122,16 @@ jobs:
         with:
           gradle-version: 8.9
 
+      - name: Decode permanent release keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_B64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_B64 secret missing!" >&2
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/mpvr-release.jks
+
       - name: Download MediaPipe .task models
         run: |
           mkdir -p native/android-dualcam-sender/app/src/main/assets
@@ -98,56 +139,67 @@ jobs:
             https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
           curl -fsSL -o native/android-dualcam-sender/app/src/main/assets/pose_landmarker_lite.task \
             https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
-          ls -lh native/android-dualcam-sender/app/src/main/assets/
 
-      - name: Build Android APK
+      - name: Build permanently-signed release APK
         working-directory: native/android-dualcam-sender
+        env:
+          ANDROID_BUILD_NUM: ${{ github.run_number }}
+          ANDROID_VERSION_CODE: ${{ steps.ver.outputs.vcode }}
+          ANDROID_KEYSTORE_PATH: /tmp/mpvr-release.jks
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk ../../MediaPipeVR-HeadsetTracker.apk
-          ls -lh ../../MediaPipeVR-HeadsetTracker.apk
+          APK_OUT="../../MediaPipeVR-HeadsetTracker-${{ steps.ver.outputs.tag }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          ls -lh "$APK_OUT"
+          # Verify permanent release signature
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_OUT"
+          fi
+          rm -f /tmp/mpvr-release.jks
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MediaPipeVR-HeadsetTracker-apk
-          path: MediaPipeVR-HeadsetTracker.apk
+          name: android-apk
+          path: MediaPipeVR-HeadsetTracker-*.apk
 
   publish:
     needs: [windows, android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: List release assets
-        run: ls -lh release-assets/
-
-      - name: Publish rolling release (latest)
-        if: github.ref == 'refs/heads/main'
+      - name: Publish versioned GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --cleanup-tag -y -R "${{ github.repository }}" 2>/dev/null || true
-          gh release create latest \
-            release-assets/MediaPipeVRStudio-win64.zip \
-            release-assets/MediaPipeVR-HeadsetTracker.apk \
+          BASE=$(tr -d '[:space:]' < VERSION)
+          TAG="v${BASE}-b${GITHUB_RUN_NUMBER}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          ls -lh release-assets/
+          gh release delete "$TAG" --cleanup-tag -y -R "${{ github.repository }}" 2>/dev/null || true
+          gh release create "$TAG" release-assets/* \
             -R "${{ github.repository }}" \
-            --target "${{ github.sha }}" --prerelease \
-            --title "Latest build (${GITHUB_SHA:0:7})" \
-            --notes "自動打包：
-          - **MediaPipeVRStudio-win64.zip**：Windows 本機調試台 + SteamVR 31骨/FBT 驅動 + install_driver.bat
-          - **MediaPipeVR-HeadsetTracker.apk**：Android 頭顯背景手追 App（含前景相機服務 + 懸浮點防後台停鏡頭 + 自動雙鏡/單鏡降級，支援搭配 Trinus VR，預設中指＋拇指捏合為主按鍵）"
+            --target "${{ github.sha }}" \
+            --latest \
+            --title "MediaPipe VR Studio v${BASE} (Build #${GITHUB_RUN_NUMBER})" \
+            --notes "## MediaPipe VR Studio v${BASE} (Build #${GITHUB_RUN_NUMBER})
 
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            release-assets/MediaPipeVRStudio-win64.zip \
-            release-assets/MediaPipeVR-HeadsetTracker.apk \
-            -R "${{ github.repository }}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+          ### 下載項目
+          - **Windows 原生桌面版 + SteamVR 驅動**：\`MediaPipeVRStudio-v${BASE}-b${GITHUB_RUN_NUMBER}-win64.zip\`（免瀏覽器，內含一鍵安裝／診斷 SteamVR 驅動）
+          - **Android 頭顯手追 App**：\`MediaPipeVR-HeadsetTracker-v${BASE}-b${GITHUB_RUN_NUMBER}.apk\`（固定正式金鑰簽署＋遞增 versionCode，之後新版本可直接覆蓋更新免先刪除）
+
+          ### 主要功能
+          - 全原生 Windows 桌面視窗（不開網頁），即時顯示 SteamVR 驅動 90Hz 心跳、Trinus HMD 狀態與即時鏡頭畫面
+          - 支援 **「手機傳畫面給電腦算（手機低溫）」** ⇄ **「手機算完傳座標（省頻寬）」** 雙端即時切換
+          - SteamVR 驅動採用原生 Index (\`knuckles\`) 設定檔，支援 SteamVR Dashboard 點擊與 VRChat 31 指骨
+          - 預設 **中指＋拇指捏合** 為主按鍵（含防誤觸差值與去抖動）"

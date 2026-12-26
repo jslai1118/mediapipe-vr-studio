@@ -35,10 +35,9 @@ import java.net.InetAddress
 import java.util.concurrent.Executors
 
 /**
- * Control & setup UI for MediaPipe VR Headset Hand Tracker.
- * After tapping "啟動背景追蹤", switch to Trinus VR and put the phone into the VR headset;
- * HeadsetTrackerService keeps rear-camera MediaPipe tracking alive via a camera Foreground Service
- * + tiny floating overlay dot.
+ * Control UI for MediaPipe VR Headset Hand Tracker.
+ * Displays app version, lets user switch between PC-Offload (stream JPEG video to PC) and
+ * Phone-Edge (compute MediaPipe on phone), and starts the foreground camera + overlay service.
  */
 class DualCamMediaPipeActivity : ComponentActivity() {
 
@@ -52,6 +51,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
     private lateinit var startStopBtn: Button
     private lateinit var overlayPermBtn: Button
     private lateinit var batteryBtn: Button
+    private lateinit var computeSpinner: Spinner
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,6 +67,9 @@ class DualCamMediaPipeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Reload in case PC desktop app remotely switched compute mode
+        config = TrackerConfig.load(this)
+        computeSpinner.setSelection(ComputeMode.entries.indexOf(config.computeMode))
         HeadsetTrackerService.onStatusChanged = { st -> runOnUiThread { renderStatus(st) } }
         renderStatus(HeadsetTrackerService.latestStatus)
         refreshPermissionButtons()
@@ -98,21 +101,20 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(24), dp(16), dp(32))
+            setPadding(dp(16), dp(22), dp(16), dp(32))
         }
 
-        // Header
         root.addView(TextView(this).apply {
-            text = "MediaPipe VR 頭顯手部追蹤"
-            textSize = 20f
+            text = "MediaPipe VR 頭顯手追  v${BuildConfig.VERSION_NAME}"
+            textSize = 19f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
         })
         root.addView(TextView(this).apply {
-            text = "手機戴在頭顯內跑 Trinus VR 時，背景維持後置鏡頭手追並將 21 點手勢送往電腦（中指＋拇指捏合＝主按鍵）。"
-            textSize = 12.5f
+            text = "手機放頭顯跑 Trinus VR 時，背景維持鏡頭手追（支援「傳畫面給電腦算」與「手機算完傳座標」隨時切換，中指＋拇指＝主按鍵）。"
+            textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(4), 0, dp(14))
+            setPadding(0, dp(4), 0, dp(12))
         })
 
         // Status Card
@@ -128,8 +130,8 @@ class DualCamMediaPipeActivity : ComponentActivity() {
             setTextColor(Color.parseColor("#F59E0B"))
         }
         statusDetail = TextView(this).apply {
-            text = "準備就緒"
-            textSize = 12.5f
+            text = "版本 v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · 準備就緒"
+            textSize = 12f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, dp(4), 0, 0)
         }
@@ -149,8 +151,29 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         }
         root.addView(startStopBtn, lpBottom(14))
 
+        // Compute Mode Card (Requirement #4!)
+        val computeCard = makeSectionCard("1. 運算端切換（也可在電腦端桌面程式一鍵切換）")
+        computeSpinner = makeSpinner(
+            ComputeMode.entries.map { it.label },
+            ComputeMode.entries.indexOf(config.computeMode)
+        ) { idx ->
+            val picked = ComputeMode.entries[idx]
+            if (picked != config.computeMode) {
+                saveConfig { copy(computeMode = picked) }
+                if (HeadsetTrackerService.latestStatus.running) {
+                    // Restart running service cleanly to apply new mode immediately
+                    ContextCompat.startForegroundService(
+                        this,
+                        Intent(this, HeadsetTrackerService::class.java).setAction(HeadsetTrackerService.ACTION_START)
+                    )
+                }
+            }
+        }
+        computeCard.addView(computeSpinner)
+        root.addView(computeCard, lpBottom(12))
+
         // PC Connection Card
-        val netCard = makeSectionCard("1. 電腦連線設定（支援 USB 網路共用或同 Wi-Fi）")
+        val netCard = makeSectionCard("2. 電腦連線設定（支援 USB 網路共用或同 Wi-Fi）")
         val ipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -179,7 +202,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         netCard.addView(ipRow, lpBottom(8))
 
         val discoverBtn = Button(this).apply {
-            text = "自動搜尋區域網路內的電腦 (UDP 8767)"
+            text = "自動搜尋電腦 (MediaPipeVRStudio.exe)"
             textSize = 13f
             setTextColor(Color.parseColor("#E2E8F0"))
             background = cardBg("#334155", 8)
@@ -189,7 +212,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         root.addView(netCard, lpBottom(12))
 
         // Camera & Headset Options Card
-        val optCard = makeSectionCard("2. 頭顯與鏡頭設定")
+        val optCard = makeSectionCard("3. 頭顯與鏡頭設定")
 
         optCard.addView(makeLabel("手機架設位置"))
         optCard.addView(makeSpinner(
@@ -223,7 +246,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
             setOnCheckedChangeListener { _, checked -> saveConfig { copy(swapHandedness = checked) } }
         })
         optCard.addView(CheckBox(this).apply {
-            text = "啟用 GPU 推論加速（不穩時可改 CPU）"
+            text = "手機算模式啟用 GPU 推論加速（不穩時可改 CPU）"
             isChecked = config.useGpu
             setTextColor(Color.parseColor("#E2E8F0"))
             setOnCheckedChangeListener { _, checked -> saveConfig { copy(useGpu = checked) } }
@@ -231,18 +254,13 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         root.addView(optCard, lpBottom(12))
 
         // Permissions Card
-        val permCard = makeSectionCard("3. 防止切到 Trinus VR 後鏡頭中斷的必要權限")
+        val permCard = makeSectionCard("4. 防止切到 Trinus VR 後鏡頭中斷的必要權限")
         overlayPermBtn = Button(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
             background = cardBg("#2563EB", 8)
             setOnClickListener {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
         }
         permCard.addView(overlayPermBtn, lpBottom(8))
@@ -257,7 +275,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         root.addView(permCard, lpBottom(12))
 
         root.addView(TextView(this).apply {
-            text = "操作提示：啟動追蹤後，直接切到 Trinus VR 並把手機裝入頭顯。螢幕邊角會出現極小圓點（綠＝追到手、黃＝搜尋中），可拖到視野外角落；連點兩下圓點可回到本頁。"
+            text = "提示：點「啟動背景追蹤」後直接切到 Trinus VR 裝進頭顯。藍點＝傳畫面給電腦算、綠點＝手機端追到手、黃點＝搜尋中；連點兩下圓點可回到本頁。"
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
         })
@@ -299,7 +317,6 @@ class DualCamMediaPipeActivity : ComponentActivity() {
                     (view as? TextView)?.setTextColor(Color.WHITE)
                     onPick(pos)
                 }
-
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
         }
@@ -350,12 +367,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
     @SuppressLint("BatteryLife")
     private fun requestIgnoreBatteryOpt() {
         try {
-            startActivity(
-                Intent(
-                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:$packageName")
-                )
-            )
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
@@ -378,8 +390,8 @@ class DualCamMediaPipeActivity : ComponentActivity() {
 
     private fun renderStatus(st: TrackerStatus) {
         if (st.running) {
-            statusTitle.text = "● 追蹤運行中 · ${st.fps} FPS · 偵測 ${st.detectedHands} 隻手"
-            statusTitle.setTextColor(Color.parseColor(if (st.detectedHands > 0) "#10B981" else "#38BDF8"))
+            statusTitle.text = "● 運行中 [${st.computeModeLabel}] · ${st.fps} FPS"
+            statusTitle.setTextColor(Color.parseColor("#10B981"))
             startStopBtn.text = "停止背景追蹤"
             startStopBtn.background = cardBg("#DC2626", 10)
         } else {
@@ -390,13 +402,12 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         }
 
         val errPart = st.lastError?.let { "\n⚠ $it" } ?: ""
-        statusDetail.text = "${st.activeModeDesc} | 加速: ${st.delegateName} | 已送出 ${st.packetsSent} 封包$errPart"
+        statusDetail.text = "v${BuildConfig.VERSION_NAME} | ${st.activeModeDesc} | ${st.delegateName} | 已送 ${st.packetsSent} 幀$errPart"
     }
 
-    /** Broadcast UDP discovery ping so MediaPipeVRStudio.exe replies with its IP automatically. */
     private fun discoverPcHost() {
         val port = portInput.text.toString().trim().toIntOrNull() ?: 8767
-        Toast.makeText(this, "正在搜尋電腦端 MediaPipeVRStudio...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在搜尋電腦端 MediaPipeVRStudio.exe...", Toast.LENGTH_SHORT).show()
         ioExec.execute {
             var foundIp: String? = null
             try {
@@ -408,8 +419,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
                     for (t in targets) {
                         try {
                             sock.send(DatagramPacket(probe, probe.size, InetAddress.getByName(t), port))
-                        } catch (_: Exception) {
-                        }
+                        } catch (_: Exception) {}
                     }
                     val buf = ByteArray(128)
                     val resp = DatagramPacket(buf, buf.size)
@@ -419,8 +429,7 @@ class DualCamMediaPipeActivity : ComponentActivity() {
                         foundIp = resp.address.hostAddress
                     }
                 }
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
             runOnUiThread {
                 if (foundIp != null) {
                     ipInput.setText(foundIp)

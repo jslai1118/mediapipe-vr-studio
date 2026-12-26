@@ -1,7 +1,14 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val versionFile = rootProject.file("../../VERSION")
+val baseVersion = if (versionFile.exists()) versionFile.readText().trim().ifEmpty { "1.2.0" } else "1.2.0"
+val buildNum = System.getenv("ANDROID_BUILD_NUM") ?: "local"
+val resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 10002)
 
 android {
     namespace = "com.mediapipevr.dualcam"
@@ -11,14 +18,34 @@ android {
         applicationId = "com.mediapipevr.dualcam"
         minSdk = 28 // Android 9+ for Camera2 LOGICAL_MULTI_CAMERA
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = resolvedVersionCode
+        versionName = if (buildNum == "local") "$baseVersion-local" else "$baseVersion (b$buildNum)"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && File(ksPath).exists()) {
+                storeFile = File(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASS")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASS")
+            }
+        }
     }
 
     buildTypes {
         release {
-            // Signed with debug config by default so GitHub Actions APKs can be sideloaded directly
-            signingConfig = signingConfigs.getByName("debug")
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            signingConfig = if (!ksPath.isNullOrBlank() && File(ksPath).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
         }
     }
@@ -33,7 +60,6 @@ android {
     }
 
     androidResources {
-        // Keep MediaPipe .task models uncompressed so AssetManager memory-maps them fast
         noCompress += listOf("task", "tflite")
     }
 }

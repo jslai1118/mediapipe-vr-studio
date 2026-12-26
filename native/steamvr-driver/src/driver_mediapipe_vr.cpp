@@ -2,10 +2,12 @@
 #include <openvr_driver.h>
 
 #include <array>
-#include <cmath>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -17,23 +19,50 @@
 
 namespace mpvr {
 
+static void DriverLog(const char* msg) {
+    if (vr::VRDriverLog()) {
+        std::string line = std::string("[MediaPipeVR] ") + msg + "\n";
+        vr::VRDriverLog()->Log(line.c_str());
+    }
+#ifdef _WIN32
+    char tempDir[MAX_PATH]{};
+    if (GetTempPathA(MAX_PATH, tempDir) > 0) {
+        std::string path = std::string(tempDir) + "mediapipe_vr_driver.log";
+        if (FILE* f = std::fopen(path.c_str(), "a")) {
+            std::fprintf(f, "[MediaPipeVR] %s\n", msg);
+            std::fclose(f);
+        }
+    }
+#endif
+}
+
+static vr::DriverPose_t MakeDefaultPose(bool connected) {
+    vr::DriverPose_t pose{};
+    pose.poseIsValid = false;
+    pose.deviceIsConnected = connected;
+    pose.result = connected ? vr::TrackingResult_Running_OutOfRange : vr::TrackingResult_Uninitialized;
+    pose.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
+    pose.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
+    pose.qRotation = {1.0, 0.0, 0.0, 0.0};
+    return pose;
+}
+
 static vr::HmdQuaternion_t ToOpenVRQuat(const float q[4]) {
-    // Incoming format is [x, y, z, w]; OpenVR HmdQuaternion_t is {w, x, y, z}
-    vr::HmdQuaternion_t out{};
-    out.w = static_cast<double>(q[3]);
-    out.x = static_cast<double>(q[0]);
-    out.y = static_cast<double>(q[1]);
-    out.z = static_cast<double>(q[2]);
-    return out;
+    // Incoming [x, y, z, w] -> OpenVR {w, x, y, z}, normalized for safety
+    const double len = std::sqrt(
+        static_cast<double>(q[0]) * q[0] +
+        static_cast<double>(q[1]) * q[1] +
+        static_cast<double>(q[2]) * q[2] +
+        static_cast<double>(q[3]) * q[3]
+    );
+    if (len < 1e-6) return {1.0, 0.0, 0.0, 0.0};
+    return {q[3] / len, q[0] / len, q[1] / len, q[2] / len};
 }
 
 static vr::HmdQuaternionf_t ToOpenVRQuatf(const float q[4]) {
-    vr::HmdQuaternionf_t out{};
-    out.w = q[3];
-    out.x = q[0];
-    out.y = q[1];
-    out.z = q[2];
-    return out;
+    const float len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len < 1e-6f) return {1.0f, 0.0f, 0.0f, 0.0f};
+    return {q[3] / len, q[0] / len, q[1] / len, q[2] / len};
 }
 
 static vr::HmdVector4_t ToOpenVRPos4(const float p[3]) {
@@ -46,7 +75,6 @@ static vr::HmdVector4_t ToOpenVRPos4(const float p[3]) {
 }
 
 static void MatToQuat(const vr::HmdMatrix34_t& m, float out[4]) {
-    // Rotation part of a 3x4 row-major matrix -> [x, y, z, w]
     const float t = m.m[0][0] + m.m[1][1] + m.m[2][2];
     float x, y, z, w;
     if (t > 0.0f) {
@@ -85,33 +113,52 @@ static void QuatMul(const float a[4], const float b[4], float out[4]) {
     out[0] = x; out[1] = y; out[2] = z; out[3] = w;
 }
 
-/** Compose a head-relative hand base pose with the live HMD pose -> SteamVR world space. */
-static bool ComposeWithHmd(MPVRHandPayload& hand) {
+static bool ReadLiveHmdPose(vr::HmdMatrix34_t& matOut, float posOut[3], float quatOut[4]) {
     vr::TrackedDevicePose_t hmd{};
     vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0.0f, &hmd, 1);
     if (!hmd.bPoseIsValid) return false;
-    const vr::HmdMatrix34_t& m = hmd.mDeviceToAbsoluteTracking;
-    const float p[3] = {hand.basePos[0], hand.basePos[1], hand.basePos[2]};
-    for (int r = 0; r < 3; ++r) {
-        hand.basePos[r] = m.m[r][0] * p[0] + m.m[r][1] * p[1] + m.m[r][2] * p[2] + m.m[r][3];
-    }
-    float hq[4];
-    MatToQuat(m, hq);
-    float q[4];
-    QuatMul(hq, hand.baseQuat, q);
-    std::memcpy(hand.baseQuat, q, sizeof(q));
+    matOut = hmd.mDeviceToAbsoluteTracking;
+    posOut[0] = matOut.m[0][3];
+    posOut[1] = matOut.m[1][3];
+    posOut[2] = matOut.m[2][3];
+    MatToQuat(matOut, quatOut);
     return true;
 }
 
 /**
- * Controllerless 31-Bone Skeletal Hand Device (Apple Vision Pro / ALVR style VRSkeletalTracking_Full)
- * with switchable Legacy Controller Emulation channels for non-hand-tracking SteamVR games.
+ * Compose a head-relative hand pose with the live SteamVR HMD pose (e.g. Trinus VR IMU rotation).
+ * If HMD pose isn't active yet, falls back to standing head height (0, 1.50, 0) so hands stay visible for testing.
+ */
+static void ComposeWithHmdOrFallback(
+    MPVRHandPayload& hand,
+    bool hmdValid,
+    const vr::HmdMatrix34_t& hmdMat,
+    const float hmdQuat[4]
+) {
+    if (!hmdValid) {
+        hand.basePos[1] += 1.50f;
+        return;
+    }
+    const float p[3] = {hand.basePos[0], hand.basePos[1], hand.basePos[2]};
+    for (int r = 0; r < 3; ++r) {
+        hand.basePos[r] = hmdMat.m[r][0] * p[0] + hmdMat.m[r][1] * p[1] + hmdMat.m[r][2] * p[2] + hmdMat.m[r][3];
+    }
+    float q[4];
+    QuatMul(hmdQuat, hand.baseQuat, q);
+    std::memcpy(hand.baseQuat, q, sizeof(q));
+}
+
+/**
+ * Valve Index ("knuckles") compatible 31-bone full skeletal hand controller.
+ * Using built-in `{indexcontroller}/input/index_controller_profile.json` ensures immediate
+ * out-of-the-box compatibility with SteamVR Dashboard clicking, VRChat finger tracking, and all SteamVR games.
  */
 class SkeletalHandDevice final : public vr::ITrackedDeviceServerDriver {
 public:
     explicit SkeletalHandDevice(bool isRight)
         : m_isRight(isRight),
-          m_serial(isRight ? "MPVR_HAND_RIGHT" : "MPVR_HAND_LEFT") {}
+          m_serial(isRight ? "MPVR_HAND_RIGHT" : "MPVR_HAND_LEFT"),
+          m_lastPose(MakeDefaultPose(true)) {}
 
     const std::string& GetSerial() const { return m_serial; }
 
@@ -120,8 +167,12 @@ public:
         vr::PropertyContainerHandle_t props =
             vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
 
-        vr::VRProperties()->SetStringProperty(props, vr::Prop_ModelNumber_String, "MediaPipe_31Bone_Hand");
-        vr::VRProperties()->SetStringProperty(props, vr::Prop_ManufacturerName_String, "MediaPipeVRStudio");
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_TrackingSystemName_String, "mediapipe_vr");
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_SerialNumber_String, m_serial.c_str());
+        vr::VRProperties()->SetStringProperty(
+            props, vr::Prop_ModelNumber_String, m_isRight ? "Knuckles Right" : "Knuckles Left"
+        );
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_ManufacturerName_String, "Valve");
         vr::VRProperties()->SetStringProperty(
             props,
             vr::Prop_RenderModelName_String,
@@ -136,44 +187,93 @@ public:
         vr::VRProperties()->SetStringProperty(
             props,
             vr::Prop_InputProfilePath_String,
-            "{mediapipe_vr}/input/mediapipe_hand_profile.json"
+            "{indexcontroller}/input/index_controller_profile.json"
         );
-        vr::VRProperties()->SetStringProperty(
-            props,
-            vr::Prop_ControllerType_String,
-            "mediapipe_hand"
-        );
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_ControllerType_String, "knuckles");
+        vr::VRProperties()->SetInt32Property(props, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
+        vr::VRProperties()->SetBoolProperty(props, vr::Prop_Identifiable_Bool, false);
 
-        // Register 31-Bone Full Optical Skeletal Hand Component (VRSkeletalTracking_Full)
-        vr::VRDriverInput()->CreateSkeletonComponent(
+        // Valid 31-bone grip-limit reference pose (never pass nullptr/0 to CreateSkeletonComponent!)
+        vr::VRBoneTransform_t gripLimit[31]{};
+        for (int i = 0; i < 31; ++i) {
+            gripLimit[i].position = {0.0f, 0.0f, 0.0f, 1.0f};
+            gripLimit[i].orientation = {1.0f, 0.0f, 0.0f, 0.0f};
+        }
+
+        const vr::EVRInputError skErr = vr::VRDriverInput()->CreateSkeletonComponent(
             props,
             m_isRight ? "/input/skeleton/right" : "/input/skeleton/left",
             m_isRight ? "/skeleton/hand/right" : "/skeleton/hand/left",
             "/pose/raw",
             vr::VRSkeletalTracking_Full,
-            nullptr,
-            0,
+            gripLimit,
+            31,
             &m_skeletonHandle
         );
+        if (skErr != vr::VRInputError_None) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "CreateSkeletonComponent (%s) error=%d", m_serial.c_str(), (int)skErr);
+            DriverLog(buf);
+        }
 
-        // Minimal dashboard + optional Legacy Controller Emulation components
+        // Standard Valve Index input channels
         vr::VRDriverInput()->CreateBooleanComponent(props, "/input/system/click", &m_sysClick);
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/system/touch", &m_sysTouch);
+
         vr::VRDriverInput()->CreateScalarComponent(
             props, "/input/trigger/value", &m_triggerVal, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
         );
         vr::VRDriverInput()->CreateBooleanComponent(props, "/input/trigger/click", &m_triggerClick);
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/trigger/touch", &m_triggerTouch);
+
         vr::VRDriverInput()->CreateScalarComponent(
             props, "/input/grip/value", &m_gripVal, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
         );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/grip/force", &m_gripForce, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/grip/touch", &m_gripTouch);
+
         vr::VRDriverInput()->CreateBooleanComponent(props, "/input/a/click", &m_btnA);
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/a/touch", &m_btnATouch);
         vr::VRDriverInput()->CreateBooleanComponent(props, "/input/b/click", &m_btnB);
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/b/touch", &m_btnBTouch);
+
         vr::VRDriverInput()->CreateScalarComponent(
             props, "/input/thumbstick/x", &m_joyX, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided
         );
         vr::VRDriverInput()->CreateScalarComponent(
             props, "/input/thumbstick/y", &m_joyY, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided
         );
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/thumbstick/click", &m_joyClick);
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/thumbstick/touch", &m_joyTouch);
 
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/trackpad/x", &m_padX, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided
+        );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/trackpad/y", &m_padY, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided
+        );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/trackpad/force", &m_padForce, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+        vr::VRDriverInput()->CreateBooleanComponent(props, "/input/trackpad/touch", &m_padTouch);
+
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/finger/index", &m_fingerIndex, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/finger/middle", &m_fingerMiddle, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/finger/ring", &m_fingerRing, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+        vr::VRDriverInput()->CreateScalarComponent(
+            props, "/input/finger/pinky", &m_fingerPinky, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided
+        );
+
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, m_lastPose, sizeof(vr::DriverPose_t));
+        DriverLog((std::string("Activated hand controller: ") + m_serial).c_str());
         return vr::VRInitError_None;
     }
 
@@ -189,13 +289,9 @@ public:
     void UpdateFromShared(const MPVRHandPayload& data, bool isTracked, bool legacyEmulation, bool pinchButtons) {
         if (m_objectId == vr::k_unTrackedDeviceIndexInvalid) return;
 
-        vr::DriverPose_t pose{};
+        vr::DriverPose_t pose = MakeDefaultPose(true);
         pose.poseIsValid = isTracked;
-        pose.deviceIsConnected = true;
         pose.result = isTracked ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
-        pose.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
-        pose.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
-
         pose.vecPosition[0] = static_cast<double>(data.basePos[0]);
         pose.vecPosition[1] = static_cast<double>(data.basePos[1]);
         pose.vecPosition[2] = static_cast<double>(data.basePos[2]);
@@ -212,7 +308,6 @@ public:
             vrBones[i].orientation = ToOpenVRQuatf(data.bones[i].quat);
         }
 
-        // Update both WithoutController (used by VRChat & OpenXR Hand Tracking) and WithController streams
         vr::VRDriverInput()->UpdateSkeletonComponent(
             m_skeletonHandle, vr::VRSkeletalMotionRange_WithoutController, vrBones, 31
         );
@@ -220,24 +315,46 @@ public:
             m_skeletonHandle, vr::VRSkeletalMotionRange_WithController, vrBones, 31
         );
 
-        // Buttons come only from the deliberate, gated pinch gestures (thumb+middle = click by default).
-        // No analog index-pinch ramp is sent, so skeletal apps like VRChat don't get accidental double clicks.
-        if (legacyEmulation || pinchButtons) {
+        const bool emitBtns = legacyEmulation || pinchButtons;
+        if (emitBtns) {
+            const bool trigClick = data.trigger > 0.85f;
+            const bool trigTouch = data.trigger > 0.05f;
+            const bool gripTouch = data.grip > 0.1f;
+            const bool btnA = data.buttonA > 0.5f;
+            const bool btnB = data.buttonB > 0.5f;
+            const bool joyTouch = (std::fabs(data.joystickX) + std::fabs(data.joystickY)) > 0.05f;
+
             vr::VRDriverInput()->UpdateScalarComponent(m_triggerVal, data.trigger, 0.0);
-            vr::VRDriverInput()->UpdateBooleanComponent(m_triggerClick, data.trigger > 0.85f, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_triggerClick, trigClick, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_triggerTouch, trigTouch, 0.0);
+
             vr::VRDriverInput()->UpdateScalarComponent(m_gripVal, data.grip, 0.0);
-            vr::VRDriverInput()->UpdateBooleanComponent(m_btnA, data.buttonA > 0.5f, 0.0);
-            vr::VRDriverInput()->UpdateBooleanComponent(m_btnB, data.buttonB > 0.5f, 0.0);
+            vr::VRDriverInput()->UpdateScalarComponent(m_gripForce, data.grip > 0.85f ? data.grip : 0.0f, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_gripTouch, gripTouch, 0.0);
+
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnA, btnA, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnATouch, btnA, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnB, btnB, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnBTouch, btnB, 0.0);
+
             vr::VRDriverInput()->UpdateScalarComponent(m_joyX, data.joystickX, 0.0);
             vr::VRDriverInput()->UpdateScalarComponent(m_joyY, data.joystickY, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_joyTouch, joyTouch, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_joyClick, false, 0.0);
         } else {
             vr::VRDriverInput()->UpdateScalarComponent(m_triggerVal, 0.0f, 0.0);
             vr::VRDriverInput()->UpdateBooleanComponent(m_triggerClick, false, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_triggerTouch, false, 0.0);
             vr::VRDriverInput()->UpdateScalarComponent(m_gripVal, 0.0f, 0.0);
+            vr::VRDriverInput()->UpdateScalarComponent(m_gripForce, 0.0f, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_gripTouch, false, 0.0);
             vr::VRDriverInput()->UpdateBooleanComponent(m_btnA, false, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnATouch, false, 0.0);
             vr::VRDriverInput()->UpdateBooleanComponent(m_btnB, false, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_btnBTouch, false, 0.0);
             vr::VRDriverInput()->UpdateScalarComponent(m_joyX, 0.0f, 0.0);
             vr::VRDriverInput()->UpdateScalarComponent(m_joyY, 0.0f, 0.0);
+            vr::VRDriverInput()->UpdateBooleanComponent(m_joyTouch, false, 0.0);
         }
     }
 
@@ -249,13 +366,29 @@ private:
 
     vr::VRInputComponentHandle_t m_skeletonHandle = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_sysClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_sysTouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_triggerVal = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_triggerClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_triggerTouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_gripVal = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_gripForce = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_gripTouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_btnA = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnATouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_btnB = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnBTouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_joyX = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_joyY = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_joyClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_joyTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_padX = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_padY = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_padForce = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_padTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerIndex = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerMiddle = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerRing = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerPinky = vr::k_ulInvalidInputComponentHandle;
 };
 
 /**
@@ -264,7 +397,9 @@ private:
 class VirtualBodyTracker final : public vr::ITrackedDeviceServerDriver {
 public:
     VirtualBodyTracker(std::string serial, std::string roleName)
-        : m_serial(std::move(serial)), m_roleName(std::move(roleName)) {}
+        : m_serial(std::move(serial)),
+          m_roleName(std::move(roleName)),
+          m_lastPose(MakeDefaultPose(false)) {}
 
     const std::string& GetSerial() const { return m_serial; }
 
@@ -273,6 +408,8 @@ public:
         vr::PropertyContainerHandle_t props =
             vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
 
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_TrackingSystemName_String, "mediapipe_vr");
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_SerialNumber_String, m_serial.c_str());
         vr::VRProperties()->SetStringProperty(props, vr::Prop_ModelNumber_String, "Vive Tracker Pro MV");
         vr::VRProperties()->SetStringProperty(props, vr::Prop_RenderModelName_String, "{htc}vr_tracker_vive_1_0");
         vr::VRProperties()->SetStringProperty(props, vr::Prop_ManufacturerName_String, "HTC");
@@ -283,7 +420,9 @@ public:
         vr::VRProperties()->SetInt32Property(
             props, vr::Prop_ControllerRoleHint_Int32, vr::TrackedControllerRole_OptOut
         );
+        vr::VRProperties()->SetInt32Property(props, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_GenericTracker);
 
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, m_lastPose, sizeof(vr::DriverPose_t));
         return vr::VRInitError_None;
     }
 
@@ -296,17 +435,13 @@ public:
 
     vr::DriverPose_t GetPose() override { return m_lastPose; }
 
-    void UpdateFromShared(const MPVRTrackerPayload& payload, bool streamActive) {
-        if (m_objectId == vr::k_unTrackedDeviceIndexInvalid) return;
+    bool UpdateFromShared(const MPVRTrackerPayload& payload, bool streamActive) {
+        if (m_objectId == vr::k_unTrackedDeviceIndexInvalid) return false;
         const bool enabled = streamActive && (payload.active > 0.5f);
 
-        vr::DriverPose_t pose{};
-        pose.deviceIsConnected = enabled;
+        vr::DriverPose_t pose = MakeDefaultPose(enabled);
         pose.poseIsValid = enabled;
         pose.result = enabled ? vr::TrackingResult_Running_OK : vr::TrackingResult_Uninitialized;
-        pose.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
-        pose.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
-
         pose.vecPosition[0] = static_cast<double>(payload.pos[0]);
         pose.vecPosition[1] = static_cast<double>(payload.pos[1]);
         pose.vecPosition[2] = static_cast<double>(payload.pos[2]);
@@ -314,6 +449,7 @@ public:
 
         m_lastPose = pose;
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, m_lastPose, sizeof(vr::DriverPose_t));
+        return enabled;
     }
 
 private:
@@ -327,6 +463,7 @@ class MediaPipeVRDriverProvider final : public vr::IServerTrackedDeviceProvider 
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
+        DriverLog("Initializing MediaPipeVR SteamVR Driver v1.2.0 (Index Knuckles 31-bone + 7 FBT)");
 
         m_leftHand = std::make_unique<SkeletalHandDevice>(false);
         m_rightHand = std::make_unique<SkeletalHandDevice>(true);
@@ -362,10 +499,12 @@ public:
         OpenSharedMemory();
         m_running = true;
         m_worker = std::thread(&MediaPipeVRDriverProvider::PollSharedMemoryLoop, this);
+        DriverLog("Driver worker thread started (90Hz IPC + status heartbeat)");
         return vr::VRInitError_None;
     }
 
     void Cleanup() override {
+        DriverLog("Cleaning up MediaPipeVR driver");
         m_running = false;
         if (m_worker.joinable()) m_worker.join();
         CloseSharedMemory();
@@ -381,24 +520,59 @@ public:
 private:
     void OpenSharedMemory() {
 #ifdef _WIN32
-        m_hMapFile = CreateFileMappingA(
-            INVALID_HANDLE_VALUE,
-            nullptr,
-            PAGE_READWRITE,
-            0,
-            sizeof(SharedMemoryBlock),
-            "Local\\MediaPipeVRSharedState"
-        );
-        if (m_hMapFile) {
-            m_sharedPtr = static_cast<SharedMemoryBlock*>(
-                MapViewOfFile(m_hMapFile, FILE_MAP_READ, 0, 0, sizeof(SharedMemoryBlock))
+        SECURITY_DESCRIPTOR sd{};
+        SECURITY_ATTRIBUTES sa{};
+        SECURITY_ATTRIBUTES* saPtr = nullptr;
+        if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+            SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE)) {
+            sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+            sa.lpSecurityDescriptor = &sd;
+            sa.bInheritHandle = FALSE;
+            saPtr = &sa;
+        }
+
+        if (!m_hMapFile) {
+            m_hMapFile = CreateFileMappingA(
+                INVALID_HANDLE_VALUE, saPtr, PAGE_READWRITE, 0,
+                sizeof(SharedMemoryBlock), "Local\\MediaPipeVRSharedState"
             );
+            if (m_hMapFile) {
+                m_sharedPtr = static_cast<SharedMemoryBlock*>(
+                    MapViewOfFile(m_hMapFile, FILE_MAP_READ, 0, 0, sizeof(SharedMemoryBlock))
+                );
+            }
+        }
+
+        if (!m_hStatusFile) {
+            m_hStatusFile = CreateFileMappingA(
+                INVALID_HANDLE_VALUE, saPtr, PAGE_READWRITE, 0,
+                sizeof(MPVRDriverStatusBlock), "Local\\MediaPipeVRDriverStatus"
+            );
+            if (m_hStatusFile) {
+                m_statusPtr = static_cast<MPVRDriverStatusBlock*>(
+                    MapViewOfFile(m_hStatusFile, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(MPVRDriverStatusBlock))
+                );
+                if (m_statusPtr) {
+                    std::memset(m_statusPtr, 0, sizeof(MPVRDriverStatusBlock));
+                    m_statusPtr->magic = MPVR_STATUS_MAGIC;
+                    m_statusPtr->driverVersion = MPVR_DRIVER_VERSION_INT;
+                }
+            }
         }
 #endif
     }
 
     void CloseSharedMemory() {
 #ifdef _WIN32
+        if (m_statusPtr) {
+            m_statusPtr->heartbeat = 0;
+            UnmapViewOfFile(m_statusPtr);
+            m_statusPtr = nullptr;
+        }
+        if (m_hStatusFile) {
+            CloseHandle(m_hStatusFile);
+            m_hStatusFile = nullptr;
+        }
         if (m_sharedPtr) {
             UnmapViewOfFile(m_sharedPtr);
             m_sharedPtr = nullptr;
@@ -412,39 +586,72 @@ private:
 
     void PollSharedMemoryLoop() {
         SharedVRPacket localCopy{};
+        uint32_t heartbeat = 0;
+        uint32_t packetsApplied = 0;
+        uint32_t lastSeqSeen = 0;
+
         while (m_running) {
-            if (!m_sharedPtr) {
+            if (!m_sharedPtr || !m_statusPtr) {
                 OpenSharedMemory();
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                continue;
             }
 
-            // Lock-free seqlock read at 90Hz
-            uint32_t seq1 = m_sharedPtr->writeLockSeq;
-            if ((seq1 & 1u) == 0u) {
-                std::memcpy(&localCopy, &m_sharedPtr->packet, sizeof(SharedVRPacket));
-                uint32_t seq2 = m_sharedPtr->writeLockSeq;
-                if (seq1 == seq2 && localCopy.magic == MPVR_PACKET_MAGIC &&
-                    localCopy.version == MPVR_PACKET_VERSION) {
-                    const bool leftTracked = (localCopy.flags & MPVR_FLAG_LEFT_TRACKED) != 0;
-                    const bool rightTracked = (localCopy.flags & MPVR_FLAG_RIGHT_TRACKED) != 0;
-                    const bool legacyMode = (localCopy.flags & MPVR_FLAG_LEGACY_EMULATION) != 0;
+            vr::HmdMatrix34_t hmdMat{};
+            float hmdPos[3] = {0.0f, 1.50f, 0.0f};
+            float hmdQuat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            const bool hmdValid = ReadLiveHmdPose(hmdMat, hmdPos, hmdQuat);
 
-                    const bool headRelative = (localCopy.flags & MPVR_FLAG_HANDS_HEAD_RELATIVE) != 0;
-                    bool lOk = leftTracked, rOk = rightTracked;
-                    if (headRelative) {
-                        if (lOk) lOk = ComposeWithHmd(localCopy.leftHand);
-                        if (rOk) rOk = ComposeWithHmd(localCopy.rightHand);
-                    }
+            bool leftActive = false;
+            bool rightActive = false;
+            uint32_t activeTrackerCount = 0;
 
-                    const bool pinchButtons = (localCopy.flags & MPVR_FLAG_PINCH_BUTTONS) != 0;
-                    m_leftHand->UpdateFromShared(localCopy.leftHand, lOk, legacyMode, pinchButtons);
-                    m_rightHand->UpdateFromShared(localCopy.rightHand, rOk, legacyMode, pinchButtons);
+            if (m_sharedPtr) {
+                uint32_t seq1 = m_sharedPtr->writeLockSeq;
+                if ((seq1 & 1u) == 0u) {
+                    std::memcpy(&localCopy, &m_sharedPtr->packet, sizeof(SharedVRPacket));
+                    uint32_t seq2 = m_sharedPtr->writeLockSeq;
+                    if (seq1 == seq2 && localCopy.magic == MPVR_PACKET_MAGIC &&
+                        localCopy.version == MPVR_PACKET_VERSION) {
+                        const bool leftTracked = (localCopy.flags & MPVR_FLAG_LEFT_TRACKED) != 0;
+                        const bool rightTracked = (localCopy.flags & MPVR_FLAG_RIGHT_TRACKED) != 0;
+                        const bool legacyMode = (localCopy.flags & MPVR_FLAG_LEGACY_EMULATION) != 0;
+                        const bool headRelative = (localCopy.flags & MPVR_FLAG_HANDS_HEAD_RELATIVE) != 0;
+                        const bool pinchButtons = (localCopy.flags & MPVR_FLAG_PINCH_BUTTONS) != 0;
 
-                    for (size_t i = 0; i < 7; ++i) {
-                        m_trackers[i]->UpdateFromShared(localCopy.trackers[i], true);
+                        if (headRelative) {
+                            if (leftTracked) ComposeWithHmdOrFallback(localCopy.leftHand, hmdValid, hmdMat, hmdQuat);
+                            if (rightTracked) ComposeWithHmdOrFallback(localCopy.rightHand, hmdValid, hmdMat, hmdQuat);
+                        }
+
+                        m_leftHand->UpdateFromShared(localCopy.leftHand, leftTracked, legacyMode, pinchButtons);
+                        m_rightHand->UpdateFromShared(localCopy.rightHand, rightTracked, legacyMode, pinchButtons);
+                        leftActive = leftTracked;
+                        rightActive = rightTracked;
+
+                        for (size_t i = 0; i < 7; ++i) {
+                            if (m_trackers[i]->UpdateFromShared(localCopy.trackers[i], true)) {
+                                activeTrackerCount++;
+                            }
+                        }
+
+                        if (localCopy.sequence != lastSeqSeen) {
+                            lastSeqSeen = localCopy.sequence;
+                            packetsApplied++;
+                        }
                     }
                 }
+            }
+
+            if (m_statusPtr) {
+                m_statusPtr->magic = MPVR_STATUS_MAGIC;
+                m_statusPtr->driverVersion = MPVR_DRIVER_VERSION_INT;
+                m_statusPtr->heartbeat = ++heartbeat;
+                m_statusPtr->packetsApplied = packetsApplied;
+                m_statusPtr->hmdPoseValid = hmdValid ? 1u : 0u;
+                m_statusPtr->leftActive = leftActive ? 1u : 0u;
+                m_statusPtr->rightActive = rightActive ? 1u : 0u;
+                m_statusPtr->trackersActive = activeTrackerCount;
+                std::memcpy(m_statusPtr->hmdPos, hmdPos, sizeof(hmdPos));
+                std::memcpy(m_statusPtr->hmdQuat, hmdQuat, sizeof(hmdQuat));
             }
 
             std::this_thread::sleep_for(std::chrono::milliseconds(11)); // ~90 Hz
@@ -460,8 +667,10 @@ private:
 
 #ifdef _WIN32
     HANDLE m_hMapFile = nullptr;
+    HANDLE m_hStatusFile = nullptr;
 #endif
     SharedMemoryBlock* m_sharedPtr = nullptr;
+    MPVRDriverStatusBlock* m_statusPtr = nullptr;
 };
 
 static MediaPipeVRDriverProvider g_driverProvider;

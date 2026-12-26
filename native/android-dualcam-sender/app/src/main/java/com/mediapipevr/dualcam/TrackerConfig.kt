@@ -2,6 +2,16 @@ package com.mediapipevr.dualcam
 
 import android.content.Context
 
+enum class ComputeMode(val wireValue: String, val label: String) {
+    PC_OFFLOAD("pc_offload", "傳畫面給電腦算（推薦：手機低溫省電、電腦可看鏡頭）"),
+    PHONE_EDGE("phone_edge", "手機算完傳座標（最省 Wi-Fi 頻寬）");
+
+    companion object {
+        fun fromWireOrName(v: String?): ComputeMode =
+            entries.firstOrNull { it.wireValue == v || it.name == v } ?: PC_OFFLOAD
+    }
+}
+
 enum class MountMode(val wireValue: String, val label: String) {
     HEADSET("headset", "頭顯模式（手機戴在臉上，僅追雙手省電）"),
     DESK("desk", "桌面副鏡模式（架在桌上，全身＋雙手）");
@@ -25,7 +35,7 @@ enum class CameraMode(val label: String) {
 
 enum class OverlayMode(val label: String) {
     DOT_KEEPALIVE("極小懸浮點（推薦，放頭顯邊角防後台停鏡頭）"),
-    MINI_HUD("迷你狀態條（顯示 FPS 與偵測手數）"),
+    MINI_HUD("迷你狀態條（顯示模式與 FPS）"),
     NONE("僅前景通知欄（不顯示懸浮點）");
 
     companion object {
@@ -35,12 +45,15 @@ enum class OverlayMode(val label: String) {
 }
 
 data class TrackerConfig(
-    val pcIp: String = "192.168.42.129", // Common Android USB tethering PC IP
+    val pcIp: String = "192.168.42.129",
     val pcUdpPort: Int = 8767,
+    val pcVideoPort: Int = 8768,
+    val computeMode: ComputeMode = ComputeMode.PC_OFFLOAD,
     val mountMode: MountMode = MountMode.HEADSET,
     val cameraMode: CameraMode = CameraMode.AUTO_DUAL,
     val overlayMode: OverlayMode = OverlayMode.DOT_KEEPALIVE,
     val rotationDeg: Int = -1, // -1 = Auto from display + sensor
+    val jpegQuality: Int = 65,
     val swapHandedness: Boolean = false,
     val useGpu: Boolean = true,
 ) {
@@ -48,10 +61,13 @@ data class TrackerConfig(
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("pcIp", pcIp.trim())
             .putInt("pcUdpPort", pcUdpPort)
+            .putInt("pcVideoPort", pcVideoPort)
+            .putString("computeMode", computeMode.wireValue)
             .putString("mountMode", mountMode.name)
             .putString("cameraMode", cameraMode.name)
             .putString("overlayMode", overlayMode.name)
             .putInt("rotationDeg", rotationDeg)
+            .putInt("jpegQuality", jpegQuality)
             .putBoolean("swapHandedness", swapHandedness)
             .putBoolean("useGpu", useGpu)
             .apply()
@@ -65,10 +81,13 @@ data class TrackerConfig(
             return TrackerConfig(
                 pcIp = p.getString("pcIp", "192.168.42.129") ?: "192.168.42.129",
                 pcUdpPort = p.getInt("pcUdpPort", 8767),
+                pcVideoPort = p.getInt("pcVideoPort", 8768),
+                computeMode = ComputeMode.fromWireOrName(p.getString("computeMode", null)),
                 mountMode = MountMode.fromName(p.getString("mountMode", null)),
                 cameraMode = CameraMode.fromName(p.getString("cameraMode", null)),
                 overlayMode = OverlayMode.fromName(p.getString("overlayMode", null)),
                 rotationDeg = p.getInt("rotationDeg", -1),
+                jpegQuality = p.getInt("jpegQuality", 65),
                 swapHandedness = p.getBoolean("swapHandedness", false),
                 useGpu = p.getBoolean("useGpu", true),
             )
@@ -78,6 +97,7 @@ data class TrackerConfig(
 
 data class TrackerStatus(
     val running: Boolean = false,
+    val computeModeLabel: String = "傳畫面給電腦算",
     val activeModeDesc: String = "未啟動",
     val delegateName: String = "-",
     val fps: Int = 0,

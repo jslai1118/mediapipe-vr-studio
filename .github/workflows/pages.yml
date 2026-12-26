@@ -1,18 +1,12 @@
-name: Deploy Tuning Console to GitHub Pages
+name: Deploy Optional Web Console to GitHub Pages (Manual)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
   pages: write
   id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
 
 jobs:
   build:

@@ -1,0 +1,6 @@
+{
+  "driver_mediapipe_vr": {
+    "enable": true,
+    "loadPriority": -10
+  }
+}
