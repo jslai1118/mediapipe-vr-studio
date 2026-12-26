@@ -1,27 +1,24 @@
 r"""
-SteamVR IPC, 2-way driver heartbeat diagnostics, and one-click SteamVR driver installer/fixer.
-Handles:
-  - Atomic seqlock writing to `Local\MediaPipeVRSharedState` (2108 bytes)
-  - Trinus VR `FreePIEDispatch` Head 6DoF writing
-  - Reading live driver status from `Local\MediaPipeVRDriverStatus` (64 bytes)
-  - Auto-discovering Steam & SteamVR across all library drives via Registry + libraryfolders.vdf
-  - Copying driver to ASCII-safe C:\ProgramData\MediaPipeVR\driver\mediapipe_vr
-  - Registering via vrpathreg.exe & patching steamvr.vrsettings (UTF-8 WITHOUT BOM!)
+SteamVR IPC, 2-way driver heartbeat + HMD pose reader, one-click SteamVR driver installer/fixer,
+and Windows LAN/Hotspot network & firewall diagnostics for v2.0 Multi-Node VR Studio.
 """
 
-from dataclasses import dataclass
+import base64
+from dataclasses import dataclass, field
+import ipaddress
 import json
 import mmap
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 PACKET_MAGIC = 0x56524D50
 PACKET_VERSION = 1
@@ -47,6 +44,7 @@ class DriverLiveStatus:
     right_active: bool = False
     trackers_active: int = 0
     hmd_pos: Tuple[float, float, float] = (0.0, 1.5, 0.0)
+    hmd_quat: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)  # [x, y, z, w]
 
 
 @dataclass
@@ -60,6 +58,14 @@ class SteamVRDiagnostics:
     blocked_by_safe_mode: bool = False
     driver_enabled_setting: bool = True
     log_path: str = ""
+
+
+@dataclass
+class LocalNetworkInfo:
+    local_ips: List[str] = field(default_factory=list)
+    gateways: List[str] = field(default_factory=list)
+    broadcasts: List[str] = field(default_factory=list)
+    arp_peers: List[str] = field(default_factory=list)
 
 
 class SteamVRSharedMemoryBridge:
@@ -127,6 +133,7 @@ class SteamVRSharedMemoryBridge:
             vals = struct.unpack_from("<8I3f4fI", self.status_shm, 0)
             magic, ver_int, hb, applied, hmd_ok, l_act, r_act, tr_act = vals[:8]
             hmd_pos = (vals[8], vals[9], vals[10])
+            hmd_quat = (vals[11], vals[12], vals[13], vals[14])
             if magic != STATUS_MAGIC:
                 return DriverLiveStatus()
             now = time.time()
@@ -147,6 +154,7 @@ class SteamVRSharedMemoryBridge:
                 right_active=bool(r_act),
                 trackers_active=tr_act,
                 hmd_pos=hmd_pos,
+                hmd_quat=hmd_quat,
             )
         except Exception:
             return DriverLiveStatus()
@@ -158,6 +166,201 @@ class SteamVRSharedMemoryBridge:
                     m.close()
             except Exception:
                 pass
+
+
+# -------------------- Local Network, Hotspot Gateway & Windows Firewall Helpers --------------------
+
+_IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def _is_usable_lan_ipv4(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(ip_str)
+        return not (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified)
+    except Exception:
+        return False
+
+
+def get_local_network_info() -> LocalNetworkInfo:
+    """
+    Collect local IPv4s, default gateways (on a phone hotspot, the gateway IS the hotspot phone!),
+    directed subnet broadcasts, and dynamic ARP neighbors (finds other phones even when AP filters broadcasts).
+    Supports Traditional/Simplified Chinese and English Windows `ipconfig`.
+    """
+    local_ips: List[str] = []
+    gateways: List[str] = []
+    broadcasts: List[str] = []
+    arp_peers: List[str] = []
+    seen_ips: Set[str] = set()
+    seen_gws: Set[str] = set()
+    seen_bcasts: Set[str] = set()
+    active_nets: List[ipaddress.IPv4Network] = []
+
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"],
+                creationflags=0x08000000,
+                text=True,
+                errors="ignore",
+                timeout=3.0,
+            )
+            cur_ip: Optional[str] = None
+            cur_mask: Optional[str] = None
+            for raw_line in out.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                low = line.lower()
+                # Match IPv4 Address (EN / zh-TW / zh-CN)
+                if ("ipv4" in low or "ip address" in low) and ":" in line:
+                    m = _IPV4_RE.search(line.split(":", 1)[1])
+                    if m and _is_usable_lan_ipv4(m.group(1)):
+                        cur_ip = m.group(1)
+                        cur_mask = None
+                        if cur_ip not in seen_ips:
+                            seen_ips.add(cur_ip)
+                            local_ips.append(cur_ip)
+                elif ("subnet mask" in low or "子網路遮罩" in line or "子网掩码" in line) and ":" in line:
+                    m = _IPV4_RE.search(line.split(":", 1)[1])
+                    if m and cur_ip:
+                        cur_mask = m.group(1)
+                        try:
+                            net = ipaddress.IPv4Network(f"{cur_ip}/{cur_mask}", strict=False)
+                            active_nets.append(net)
+                            bc = str(net.broadcast_address)
+                            if bc not in seen_bcasts:
+                                seen_bcasts.add(bc)
+                                broadcasts.append(bc)
+                        except Exception:
+                            pass
+                elif ("default gateway" in low or "預設閘道" in line or "默认网关" in line) and ":" in line:
+                    m = _IPV4_RE.search(line.split(":", 1)[1])
+                    if m and _is_usable_lan_ipv4(m.group(1)):
+                        gw = m.group(1)
+                        if gw not in seen_gws:
+                            seen_gws.add(gw)
+                            gateways.append(gw)
+                elif cur_ip and ":" not in line:
+                    # Continuation line under Default Gateway (when IPv6 gateway is printed first)
+                    m = _IPV4_RE.search(line)
+                    if m and _is_usable_lan_ipv4(m.group(1)):
+                        gw = m.group(1)
+                        if gw not in seen_gws and gw not in seen_ips:
+                            seen_gws.add(gw)
+                            gateways.append(gw)
+        except Exception:
+            pass
+
+        # Parse dynamic ARP neighbors on active local subnets (finds S20 FE on A54 hotspot even if broadcast is filtered!)
+        try:
+            arp_out = subprocess.check_output(
+                ["arp", "-a"],
+                creationflags=0x08000000,
+                text=True,
+                errors="ignore",
+                timeout=2.5,
+            )
+            seen_peers: Set[str] = set()
+            for line in arp_out.splitlines():
+                m = _IPV4_RE.search(line)
+                if not m:
+                    continue
+                ip_s = m.group(1)
+                if ip_s in seen_ips or ip_s in seen_bcasts or ip_s in seen_peers or not _is_usable_lan_ipv4(ip_s):
+                    continue
+                ip_obj = ipaddress.IPv4Address(ip_s)
+                if any(ip_obj in net for net in active_nets):
+                    # Skip broadcast/network addresses
+                    if any(ip_obj == net.broadcast_address or ip_obj == net.network_address for net in active_nets):
+                        continue
+                    seen_peers.add(ip_s)
+                    arp_peers.append(ip_s)
+                    if len(arp_peers) >= 32:
+                        break
+        except Exception:
+            pass
+    else:
+        # Non-Windows fallback (Linux CI / dev)
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                ip_s = s.getsockname()[0]
+                if _is_usable_lan_ipv4(ip_s):
+                    local_ips.append(ip_s)
+                    net = ipaddress.IPv4Network(f"{ip_s}/24", strict=False)
+                    broadcasts.append(str(net.broadcast_address))
+            finally:
+                s.close()
+        except Exception:
+            pass
+
+    if not broadcasts:
+        for ip_s in local_ips:
+            try:
+                net = ipaddress.IPv4Network(f"{ip_s}/24", strict=False)
+                bc = str(net.broadcast_address)
+                if bc not in seen_bcasts:
+                    seen_bcasts.add(bc)
+                    broadcasts.append(bc)
+            except Exception:
+                pass
+
+    return LocalNetworkInfo(
+        local_ips=local_ips,
+        gateways=gateways,
+        broadcasts=broadcasts,
+        arp_peers=arp_peers,
+    )
+
+
+def check_windows_firewall_opened() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        res = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=MediaPipeVR_TCP"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            creationflags=0x08000000,
+            timeout=3.0,
+        )
+        return res.returncode == 0 and "8768" in res.stdout
+    except Exception:
+        return False
+
+
+def open_windows_firewall_ports() -> Tuple[bool, str]:
+    """Elevate once via PowerShell -EncodedCommand (UTF-16LE base64, zero escaping pitfalls) to add profile=any rules."""
+    if os.name != "nt":
+        return False, "僅支援 Windows。"
+    ps_inner = "\n".join([
+        'netsh advfirewall firewall delete rule name="MediaPipeVR_UDP" | Out-Null',
+        'netsh advfirewall firewall delete rule name="MediaPipeVR_TCP" | Out-Null',
+        'netsh advfirewall firewall delete rule name="MediaPipeVR_CTRL" | Out-Null',
+        'netsh advfirewall firewall add rule name="MediaPipeVR_UDP" dir=in action=allow protocol=UDP localport=8767 profile=any | Out-Null',
+        'netsh advfirewall firewall add rule name="MediaPipeVR_TCP" dir=in action=allow protocol=TCP localport=8768 profile=any | Out-Null',
+        'netsh advfirewall firewall add rule name="MediaPipeVR_CTRL" dir=in action=allow protocol=UDP localport=8769 profile=any | Out-Null',
+    ])
+    enc_inner = base64.b64encode(ps_inner.encode("utf-16-le")).decode("ascii")
+    ps_launch = f"Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{enc_inner}'"
+    enc_launch = base64.b64encode(ps_launch.encode("utf-16-le")).decode("ascii")
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", enc_launch],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            creationflags=0x08000000,
+            timeout=25.0,
+        )
+        if res.returncode == 0 and check_windows_firewall_opened():
+            return True, "已放行 Windows 公用／私人網路防火牆（UDP 8767、TCP 8768、UDP 8769）！"
+        return False, "未完成防火牆放行（請在彈出的系統管理員 UAC 視窗點「是」）。\n註：v2.0 電腦會主動反向連往手機 :8770，即使不開防火牆通常也能直連。"
+    except Exception as exc:
+        return False, f"防火牆設定失敗：{exc}"
 
 
 # -------------------- SteamVR Auto-Discovery & Installer --------------------
@@ -220,7 +423,6 @@ def find_steam_and_steamvr() -> Tuple[Optional[Path], Optional[Path]]:
             except Exception:
                 pass
 
-    # Also inspect openvrpaths.vrpath runtime list
     vrpath_file = Path(os.environ.get("LOCALAPPDATA", "")) / "openvr" / "openvrpaths.vrpath"
     if vrpath_file.exists():
         try:
@@ -244,7 +446,7 @@ def is_vrserver_running() -> bool:
     try:
         out = subprocess.check_output(
             ["tasklist", "/FI", "IMAGENAME eq vrserver.exe", "/NH"],
-            creationflags=0x08000000,  # CREATE_NO_WINDOW
+            creationflags=0x08000000,
             text=True,
             errors="ignore",
         )
@@ -263,7 +465,6 @@ def get_steamvr_diagnostics() -> SteamVRDiagnostics:
     diag.steamvr_dir = str(steamvr_dir) if steamvr_dir else None
     diag.vrserver_running = is_vrserver_running()
 
-    # Check openvrpaths.vrpath for registered mediapipe_vr driver
     vrpath_file = Path(os.environ.get("LOCALAPPDATA", "")) / "openvr" / "openvrpaths.vrpath"
     if vrpath_file.exists():
         try:
@@ -276,7 +477,6 @@ def get_steamvr_diagnostics() -> SteamVRDiagnostics:
         except Exception:
             pass
 
-    # Check steamvr.vrsettings
     if steam_path:
         cfg_file = steam_path / "config" / "steamvr.vrsettings"
         if cfg_file.exists():
@@ -303,7 +503,6 @@ def install_or_repair_steamvr_driver() -> Tuple[bool, str]:
     if not steamvr_dir:
         return False, "找不到 SteamVR！請先透過 Steam 安裝並啟動過一次 SteamVR。"
 
-    # 1. Copy driver into pure-ASCII ProgramData path (avoids Chinese Desktop path issues & survives zip moves)
     try:
         ASCII_DRIVER_INSTALL_DIR.parent.mkdir(parents=True, exist_ok=True)
         if ASCII_DRIVER_INSTALL_DIR.exists():
@@ -314,7 +513,6 @@ def install_or_repair_steamvr_driver() -> Tuple[bool, str]:
 
     vrpathreg = steamvr_dir / "bin" / "win64" / "vrpathreg.exe"
 
-    # 2. Clean any stale mediapipe_vr registrations first, then add clean ASCII path
     vrpath_file = Path(os.environ.get("LOCALAPPDATA", "")) / "openvr" / "openvrpaths.vrpath"
     if vrpath_file.exists():
         try:
@@ -334,7 +532,6 @@ def install_or_repair_steamvr_driver() -> Tuple[bool, str]:
     if res.returncode != 0:
         return False, f"vrpathreg 註冊失敗: {res.stdout} {res.stderr}"
 
-    # 3. Patch steamvr.vrsettings as UTF-8 WITHOUT BOM (never use PowerShell Set-Content UTF8 BOM!)
     if steam_path:
         cfg_file = steam_path / "config" / "steamvr.vrsettings"
         cfg_file.parent.mkdir(parents=True, exist_ok=True)

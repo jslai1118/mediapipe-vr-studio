@@ -28,8 +28,10 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
 import android.media.Image
 import android.media.ImageReader
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -37,8 +39,13 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.Display
 import android.view.Gravity
@@ -63,13 +70,21 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.NoRouteToHostException
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -79,14 +94,23 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.atan
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.tan
 
 /**
- * Dual-mode background Camera2 tracker designed to run cleanly behind Trinus VR:
- *   - ComputeMode.PC_OFFLOAD : encodes camera frames to fast JPEG (`MPVF` header + JPEG) and
- *                              streams over TCP :8768 to MediaPipeVRStudio.exe (keeps phone cool).
- *   - ComputeMode.PHONE_EDGE : runs MediaPipe Hand/Pose Landmarker on-device and sends compact
- *                              2D+3D landmarks over UDP :8767.
- *   - Listens on UDP :8769 for live remote mode switch commands from the Windows Desktop App.
+ * v2.0 Multi-Node Background Camera2 Tracker (Galaxy S20 FE HMD + Galaxy A54 Desk Base Station).
+ *
+ * Key v2.0 upgrades:
+ *  1. Zero-Firewall Reverse-Connect: listens on TCP :8770 and answers PC UDP :8769 scans
+ *     so Windows PC connects OUTBOUND to both A54 (Hotspot Gateway) and S20 FE (Wi-Fi Client),
+ *     completely bypassing Windows Public Network inbound firewall.
+ *  2. Samsung One UI True 0.5x Ultrawide (CONTROL_ZOOM_RATIO) + TEMPLATE_PREVIEW + EIS/OIS OFF
+ *     for zero-crop 123-deg FOV and 60fps HMD / 30fps Desk capture.
+ *  3. Strict single-model loading per role:
+ *     - HMD + PHONE_EDGE  -> HandLandmarker ONLY (Adreno GPU 45-60fps, <0.4 Mbps)
+ *     - DESK + PHONE_EDGE -> PoseLandmarker ONLY (33 full-body points incl. world 3D)
+ *     - PC_OFFLOAD        -> Fast NV21->JPEG MPV2 video stream (skips encoding when PC offline)
+ *  4. PC-to-Phone TTS + ToneGenerator + Haptic Vibration feedback (for speakerless PCs like AG32C).
  */
 class HeadsetTrackerService : Service() {
 
@@ -96,22 +120,38 @@ class HeadsetTrackerService : Service() {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private val netExecutor = Executors.newSingleThreadExecutor()
-    private val ctrlExecutor = Executors.newSingleThreadExecutor()
-    private var udpSocket: DatagramSocket? = null
-    private var ctrlSocket: DatagramSocket? = null
-    private var cachedTargetAddr: InetAddress? = null
-    private var tcpSocket: Socket? = null
-    private var tcpOut: OutputStream? = null
-    private var lastTcpRetryMs: Long = 0L
+    private val ctrlExecutor = Executors.newCachedThreadPool()
+
+    // Full-duplex MPV2 TCP link (primary: PC reverse-connects to :8770; fallback: outbound to pcIp:8768)
+    private val connLock = Any()
+    private var serverSocket: ServerSocket? = null
+    private var ctrlUdpSocket: DatagramSocket? = null
+    private var activeSocket: Socket? = null
+    private var activeOut: OutputStream? = null
+    private var activePcIp: String? = null
+    private var activeIsReverse: Boolean = false
+    private var lastOutboundAttemptMs: Long = 0L
 
     private var wakeLock: PowerManager.WakeLock? = null
+
+    // Phone audio / TTS / vibration feedback (for PCs with no speakers)
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady: Boolean = false
+    @Volatile
+    private var pendingTtsText: String? = null
+    private var toneGen: ToneGenerator? = null
+    @Volatile
+    private var flashColorOverride: String? = null
+    @Volatile
+    private var flashUntilMs: Long = 0L
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var uwReader: ImageReader? = null
     private var mainReader: ImageReader? = null
 
-    // Reusable per-stream buffers (avoid per-frame allocations)
+    // Reusable per-stream buffers (avoid per-frame GC churn)
     private var uwPixels: IntArray? = null
     private var uwBitmap: Bitmap? = null
     private var mainPixels: IntArray? = null
@@ -127,15 +167,13 @@ class HeadsetTrackerService : Service() {
 
     private var uwSensorOrientation = 90
     private var mainSensorOrientation = 90
-    private var uwFovDiagDeg = 118.0
+    private var uwFovDiagDeg = 123.0
     private var mainFovDiagDeg = 78.0
+    private var activeLensDesc = "未啟動"
 
     private var handLandmarkerUw: HandLandmarker? = null
     private var handLandmarkerMain: HandLandmarker? = null
     private var poseLandmarkerUw: PoseLandmarker? = null
-
-    @Volatile
-    private var latestPose2D: JSONArray? = null
 
     // Floating overlay widgets
     private var windowManager: WindowManager? = null
@@ -154,15 +192,30 @@ class HeadsetTrackerService : Service() {
     @Volatile
     private var currentHands = 0
     @Volatile
+    private var currentPoseDetected = false
+    @Volatile
     private var isStopping = false
     private var activeSingleFallback = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TEST_FEEDBACK -> {
+                config = TrackerConfig.load(this)
+                initFeedbackEngines()
+                triggerFeedback(
+                    tone = "done",
+                    ttsText = if (config.mountMode == MountMode.HEADSET) "頭顯語音與震動測試正常" else "桌面基地台提示音正常",
+                    vibratePattern = longArrayOf(0L, 90L, 70L, 140L),
+                    flashHex = "#06B6D4",
+                )
+                return START_NOT_STICKY
+            }
         }
 
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -186,8 +239,10 @@ class HeadsetTrackerService : Service() {
         }
 
         acquireWakeLock()
+        initFeedbackEngines()
         attachFloatingOverlayIfAllowed()
-        startRemoteControlListener()
+        startDiscoveryResponder()
+        startReverseTcpServer()
         startTrackingPipeline()
 
         return START_NOT_STICKY
@@ -200,62 +255,430 @@ class HeadsetTrackerService : Service() {
             .apply { acquire(6 * 60 * 60 * 1000L) }
     }
 
-    /** Listens on UDP :8769 so Windows Desktop App can flip PC_OFFLOAD <-> PHONE_EDGE live. */
-    private fun startRemoteControlListener() {
-        if (ctrlSocket != null) return
+    // -------------------- Phone Audio / TTS / Haptic Feedback Engine --------------------
+
+    private fun initFeedbackEngines() {
+        if (tts == null) {
+            try {
+                tts = TextToSpeech(applicationContext) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        val res = tts?.setLanguage(Locale.TAIWAN)
+                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            tts?.setLanguage(Locale.TRADITIONAL_CHINESE)
+                        }
+                        ttsReady = true
+                        val queued = pendingTtsText
+                        pendingTtsText = null
+                        if (!queued.isNullOrBlank() && config.feedbackSound) {
+                            try {
+                                tts?.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "mpvr_fb_q")
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "TTS init failed: ${e.message}")
+            }
+        }
+        if (toneGen == null) {
+            try {
+                toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 88)
+            } catch (e: Exception) {
+                Log.w(TAG, "ToneGenerator init failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun triggerFeedback(
+        tone: String?,
+        ttsText: String?,
+        vibratePattern: LongArray?,
+        flashHex: String?,
+    ) {
+        if (!flashHex.isNullOrBlank()) {
+            flashColorOverride = flashHex
+            flashUntilMs = SystemClock.uptimeMillis() + 2600L
+            refreshOverlayVisuals()
+        }
+        if (!ttsText.isNullOrBlank()) {
+            updateStatus { copy(lastFeedback = ttsText) }
+        }
+        if (config.feedbackSound) {
+            try {
+                when (tone) {
+                    "tick" -> toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
+                    "done" -> toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 260)
+                    "recenter" -> toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+                    "warn" -> toneGen?.startTone(ToneGenerator.TONE_PROP_NACK, 240)
+                }
+            } catch (_: Exception) {
+            }
+            if (!ttsText.isNullOrBlank()) {
+                if (ttsReady) {
+                    try {
+                        tts?.speak(ttsText, TextToSpeech.QUEUE_FLUSH, null, "mpvr_fb")
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    pendingTtsText = ttsText
+                }
+            }
+        }
+        if (config.feedbackVibrate && vibratePattern != null && vibratePattern.isNotEmpty()) {
+            try {
+                val vib: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (vib?.hasVibrator() == true) {
+                    if (vibratePattern.size == 1) {
+                        vib.vibrate(VibrationEffect.createOneShot(vibratePattern[0].coerceIn(20L, 600L), VibrationEffect.DEFAULT_AMPLITUDE))
+                    } else {
+                        vib.vibrate(VibrationEffect.createWaveform(vibratePattern, -1))
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Vibration failed: ${e.message}")
+            }
+        }
+    }
+
+    // -------------------- Zero-Firewall Multi-Node Discovery & Reverse TCP Server --------------------
+
+    private fun startDiscoveryResponder() {
+        if (ctrlUdpSocket != null) return
         ctrlExecutor.execute {
             try {
-                val sock = DatagramSocket(CTRL_UDP_PORT)
-                sock.soTimeout = 1000
-                ctrlSocket = sock
-                val buf = ByteArray(128)
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(CTRL_UDP_PORT))
+                    soTimeout = 1000
+                }
+                ctrlUdpSocket = sock
+                val buf = ByteArray(512)
                 while (!isStopping) {
                     try {
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
                         val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
-                        if (msg.startsWith("SET_MODE:")) {
-                            val wanted = ComputeMode.fromWireOrName(msg.removePrefix("SET_MODE:"))
-                            if (wanted != config.computeMode) {
-                                config = config.copy(computeMode = wanted)
-                                config.save(this)
-                                mainHandler.post {
-                                    if (!isStopping) startTrackingPipeline()
+                        val senderIp = pkt.address?.hostAddress
+                        when {
+                            msg.startsWith("MPVR_PC_SCAN") -> {
+                                // Answer immediately to PC's outbound UDP pinhole so Windows Firewall lets reply through!
+                                val reply = "MPVR_NODE_READY|${config.nodeId}|${config.mountMode.wireValue}|${config.nodeServerPort}|${config.computeMode.wireValue}|${TrackerConfig.friendlyModelName()}"
+                                val rb = reply.toByteArray(Charsets.UTF_8)
+                                sock.send(DatagramPacket(rb, rb.size, pkt.address, pkt.port))
+                                if (!senderIp.isNullOrBlank() && config.pcIp.isBlank()) {
+                                    config = config.copy(pcIp = senderIp)
+                                    config.save(this)
                                 }
                             }
+                            msg.startsWith("SET_MODE:") -> {
+                                applyRemoteModeSwitch(msg.removePrefix("SET_MODE:"))
+                            }
                         }
+                    } catch (_: SocketTimeoutException) {
                     } catch (_: Exception) {
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Control UDP listener bind failed: ${e.message}")
+                Log.w(TAG, "Discovery UDP :$CTRL_UDP_PORT bind failed: ${e.message}")
             }
         }
     }
+
+    /**
+     * Listens on TCP :8770 so Windows MediaPipeVRStudio.exe can initiate an OUTBOUND TCP connection
+     * directly to this phone (bypassing Windows Public Network inbound firewall on hotspots!).
+     */
+    private fun startReverseTcpServer() {
+        if (serverSocket != null) return
+        ctrlExecutor.execute {
+            try {
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(config.nodeServerPort))
+                    soTimeout = 1000
+                }
+                serverSocket = ss
+                while (!isStopping) {
+                    val client = try {
+                        ss.accept()
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: Exception) {
+                        break
+                    }
+                    attachPcSocket(client, isReverse = true)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Reverse TCP server :${config.nodeServerPort} failed: ${e.message}")
+                updateStatus { copy(lastError = "節點埠 :${config.nodeServerPort} 開啟失敗: ${e.message}") }
+            }
+        }
+    }
+
+    private fun attachPcSocket(sock: Socket, isReverse: Boolean) {
+        try {
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            sock.soTimeout = 0
+        } catch (_: Exception) {
+        }
+        val remoteIp = sock.inetAddress?.hostAddress ?: "PC"
+        synchronized(connLock) {
+            closeActiveSocketLocked()
+            activeSocket = sock
+            activeOut = sock.getOutputStream()
+            activePcIp = remoteIp
+            activeIsReverse = isReverse
+        }
+        val desc = if (isReverse) "PC 反向直連 $remoteIp (免防火牆)" else "已連至 PC $remoteIp"
+        updateStatus {
+            copy(
+                pcConnected = true,
+                connectedPcIp = remoteIp,
+                connectionDesc = desc,
+                lastError = null,
+            )
+        }
+        updateNotification("$desc | ${activeLensDesc}")
+        refreshOverlayVisuals()
+
+        // Push HELLO immediately so PC registers our node_id, mount, lens, and compute mode
+        sendHelloFrame()
+
+        // Spawn reader loop to receive PC control/feedback/ping commands on this duplex TCP connection
+        ctrlExecutor.execute {
+            runPcReaderLoop(sock)
+        }
+    }
+
+    private fun runPcReaderLoop(sock: Socket) {
+        try {
+            val dis = DataInputStream(BufferedInputStream(sock.getInputStream()))
+            val hdr = ByteArray(MPV2_HEADER_SIZE)
+            while (!isStopping && !sock.isClosed) {
+                dis.readFully(hdr)
+                if (hdr[0] != 'M'.code.toByte() || hdr[1] != 'P'.code.toByte() ||
+                    hdr[2] != 'V'.code.toByte() || hdr[3] != '2'.code.toByte()
+                ) {
+                    break
+                }
+                val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                bb.position(4)
+                val msgType = bb.get().toInt() and 0xFF
+                bb.get() // flags
+                bb.short // reserved
+                val payloadLen = bb.int
+                if (payloadLen < 0 || payloadLen > 1_000_000) break
+                val body = ByteArray(payloadLen)
+                if (payloadLen > 0) dis.readFully(body)
+
+                if (msgType == MSG_CONTROL_JSON) {
+                    handlePcControlJson(String(body, Charsets.UTF_8))
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            var wasActive = false
+            synchronized(connLock) {
+                if (activeSocket == sock) {
+                    closeActiveSocketLocked()
+                    wasActive = true
+                }
+            }
+            if (wasActive && !isStopping) {
+                updateStatus {
+                    copy(
+                        pcConnected = false,
+                        connectedPcIp = null,
+                        connectionDesc = "等待電腦自動連入 (本機 :${config.nodeServerPort})...",
+                    )
+                }
+                refreshOverlayVisuals()
+            }
+        }
+    }
+
+    private fun handlePcControlJson(raw: String) {
+        try {
+            val j = JSONObject(raw)
+            when (j.optString("cmd")) {
+                "ping" -> {
+                    val pong = JSONObject().apply {
+                        put("node_id", config.nodeId)
+                        put("pc_ms", j.optDouble("pc_ms", 0.0))
+                        put("phone_ms", SystemClock.elapsedRealtime().toDouble())
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    netExecutor.execute { sendFramed(MSG_PONG_JSON, pong) }
+                }
+                "set_mode" -> {
+                    applyRemoteModeSwitch(j.optString("mode"))
+                }
+                "set_mount" -> {
+                    val wanted = MountMode.fromName(j.optString("mount"))
+                    if (wanted != config.mountMode) {
+                        config = config.copy(mountMode = wanted)
+                        config.save(this)
+                        mainHandler.post { if (!isStopping) startTrackingPipeline() }
+                    }
+                }
+                "set_flip" -> {
+                    val flip = j.optBoolean("flip", config.flipHorizontal)
+                    if (flip != config.flipHorizontal) {
+                        config = config.copy(flipHorizontal = flip)
+                        config.save(this)
+                    }
+                }
+                "feedback" -> {
+                    val tone = j.optString("tone", "")
+                    val ttsText = j.optString("tts", "")
+                    val flashHex = j.optString("flash_color", "")
+                    val patArr = j.optJSONArray("vibrate_pattern")
+                    val vibPat: LongArray? = if (patArr != null && patArr.length() > 0) {
+                        LongArray(patArr.length()) { i -> patArr.optLong(i, 60L) }
+                    } else if (j.has("vibrate_ms")) {
+                        longArrayOf(j.optLong("vibrate_ms", 70L))
+                    } else {
+                        null
+                    }
+                    mainHandler.post {
+                        triggerFeedback(tone, ttsText, vibPat, flashHex)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Control JSON parse error: ${e.message}")
+        }
+    }
+
+    private fun applyRemoteModeSwitch(wire: String) {
+        val wanted = ComputeMode.fromWireOrName(wire)
+        if (wanted != config.computeMode) {
+            config = config.copy(computeMode = wanted)
+            config.save(this)
+            mainHandler.post {
+                if (!isStopping) startTrackingPipeline()
+            }
+        }
+    }
+
+    private fun sendHelloFrame() {
+        val hello = JSONObject().apply {
+            put("node_id", config.nodeId)
+            put("model", TrackerConfig.friendlyModelName())
+            put("mount", config.mountMode.wireValue)
+            put("compute_mode", config.computeMode.wireValue)
+            put("lens_desc", activeLensDesc)
+            put("fov_diag", r2(uwFovDiagDeg))
+            put("version", BuildConfig.VERSION_NAME)
+            put("flip_h", config.flipHorizontal)
+        }.toString().toByteArray(Charsets.UTF_8)
+        netExecutor.execute { sendFramed(MSG_HELLO_JSON, hello) }
+    }
+
+    private fun tryOutboundFallbackIfNeeded() {
+        if (isPcConnected()) return
+        val ip = config.pcIp.trim()
+        if (ip.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastOutboundAttemptMs < 2500L) return
+        lastOutboundAttemptMs = now
+        try {
+            val sock = Socket()
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(ip, config.pcVideoPort), 900)
+            attachPcSocket(sock, isReverse = false)
+        } catch (e: SocketTimeoutException) {
+            updateStatus {
+                copy(
+                    connectionDesc = "等待電腦主動連入 :${config.nodeServerPort}（主動連 $ip 逾時：可能是電腦公用網路防火牆）",
+                )
+            }
+        } catch (e: ConnectException) {
+            updateStatus {
+                copy(connectionDesc = "等待電腦端啟動 MediaPipeVRStudio.exe（$ip 未監聽）")
+            }
+        } catch (e: NoRouteToHostException) {
+            updateStatus {
+                copy(lastError = "無法連往 $ip（不同網段或手機開了 VPN）")
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isPcConnected(): Boolean = synchronized(connLock) {
+        activeSocket != null && activeOut != null && !(activeSocket?.isClosed ?: true)
+    }
+
+    private fun sendFramed(msgType: Int, payload: ByteArray): Boolean {
+        synchronized(connLock) {
+            val out = activeOut ?: return false
+            return try {
+                val hdr = ByteBuffer.allocate(MPV2_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put('M'.code.toByte())
+                    put('P'.code.toByte())
+                    put('V'.code.toByte())
+                    put('2'.code.toByte())
+                    put(msgType.toByte())
+                    put(0.toByte())
+                    putShort(0.toShort())
+                    putInt(payload.size)
+                }.array()
+                out.write(hdr)
+                out.write(payload)
+                out.flush()
+                true
+            } catch (e: Exception) {
+                closeActiveSocketLocked()
+                updateStatus {
+                    copy(
+                        pcConnected = false,
+                        connectedPcIp = null,
+                        connectionDesc = "連線中斷，等待電腦自動重連 (:${config.nodeServerPort})...",
+                    )
+                }
+                refreshOverlayVisuals()
+                false
+            }
+        }
+    }
+
+    private fun closeActiveSocketLocked() {
+        try { activeOut?.close() } catch (_: Exception) {}
+        try { activeSocket?.close() } catch (_: Exception) {}
+        activeOut = null
+        activeSocket = null
+        activePcIp = null
+        activeIsReverse = false
+    }
+
+    // -------------------- Tracking Pipeline & Role-Strict Model Init --------------------
 
     private fun startTrackingPipeline() {
         teardownCameraAndModels()
 
         cameraThread = HandlerThread("MPVR-Camera").apply { start() }
         cameraHandler = Handler(cameraThread!!.looper)
-        udpSocket = DatagramSocket()
-        cachedTargetAddr = null
-        netExecutor.execute {
-            closeTcpLocked()
-            cachedTargetAddr = try {
-                InetAddress.getByName(config.pcIp.trim())
-            } catch (_: Exception) {
-                null
-            }
-        }
 
-        val modeShort = if (config.computeMode == ComputeMode.PC_OFFLOAD) "電腦算 (傳影像)" else "手機算 (傳座標)"
+        val mountShort = if (config.mountMode == MountMode.DESK) "桌面 Desk" else "頭顯 HMD"
+        val modeShort = if (config.computeMode == ComputeMode.PC_OFFLOAD) "電腦算(傳影像)" else "手機算(傳座標)"
+        val ipsStr = getLocalLanIps().joinToString(", ").ifEmpty { "未偵測到區網 IP" }
         updateStatus {
             copy(
                 running = true,
+                nodeId = config.nodeId,
+                mountLabel = mountShort,
                 computeModeLabel = modeShort,
-                activeModeDesc = if (config.computeMode == ComputeMode.PC_OFFLOAD) "啟動影像串流..." else "載入 MediaPipe 模型...",
+                activeModeDesc = "初始化鏡頭...",
                 delegateName = if (config.computeMode == ComputeMode.PC_OFFLOAD) "PC 端算" else "-",
+                localIps = ipsStr,
+                connectionDesc = if (isPcConnected()) connectionDesc else "等待電腦自動連入 (本機 :${config.nodeServerPort})...",
                 lastError = null,
             )
         }
@@ -263,9 +686,12 @@ class HeadsetTrackerService : Service() {
         cameraHandler?.post {
             try {
                 if (config.computeMode == ComputeMode.PHONE_EDGE) {
-                    initLandmarkers()
+                    initLandmarkersForRole()
                 }
                 openCameras(allowDual = config.cameraMode == CameraMode.AUTO_DUAL)
+                if (isPcConnected()) {
+                    sendHelloFrame()
+                }
             } catch (e: Throwable) {
                 Log.e(TAG, "Pipeline init failed", e)
                 updateStatus {
@@ -276,18 +702,24 @@ class HeadsetTrackerService : Service() {
         }
     }
 
-    private fun initLandmarkers() {
+    /**
+     * Strict single-model loading per role:
+     *  - HMD (S20 FE) : ONLY HandLandmarker (zero Pose heat -> 45~60fps Adreno GPU!)
+     *  - DESK (A54)   : ONLY PoseLandmarker (33 full-body points + world 3D, zero wasted hand GPU load!)
+     */
+    private fun initLandmarkersForRole() {
         val tryDelegates = if (config.useGpu) listOf(Delegate.GPU, Delegate.CPU) else listOf(Delegate.CPU)
         var lastErr: Throwable? = null
 
         for (delegate in tryDelegates) {
             try {
-                handLandmarkerUw = buildHandLandmarker(delegate, isMain = false)
-                if (config.cameraMode == CameraMode.AUTO_DUAL) {
-                    handLandmarkerMain = buildHandLandmarker(delegate, isMain = true)
-                }
                 if (config.mountMode == MountMode.DESK) {
                     poseLandmarkerUw = buildPoseLandmarker(delegate)
+                } else {
+                    handLandmarkerUw = buildHandLandmarker(delegate, isMain = false)
+                    if (config.cameraMode == CameraMode.AUTO_DUAL) {
+                        handLandmarkerMain = buildHandLandmarker(delegate, isMain = true)
+                    }
                 }
                 updateStatus { copy(delegateName = delegate.name) }
                 return
@@ -335,20 +767,29 @@ class HeadsetTrackerService : Service() {
             )
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumPoses(1)
-            .setMinPoseDetectionConfidence(0.5f)
-            .setMinPosePresenceConfidence(0.5f)
-            .setMinTrackingConfidence(0.5f)
-            .setResultListener { result, _ -> onPoseResult(result) }
-            .setErrorListener { e -> Log.w(TAG, "PoseLandmarker error: ${e.message}") }
+            .setMinPoseDetectionConfidence(0.48f)
+            .setMinPosePresenceConfidence(0.48f)
+            .setMinTrackingConfidence(0.48f)
+            .setResultListener { result, _ ->
+                onPoseResult(result)
+                uwBusy.set(false)
+            }
+            .setErrorListener { e ->
+                Log.w(TAG, "PoseLandmarker error: ${e.message}")
+                uwBusy.set(false)
+            }
             .build()
         return PoseLandmarker.createFromOptions(this, opts)
     }
+
+    // -------------------- Samsung One UI 0.5x Ultrawide + Zero-EIS Camera2 --------------------
 
     private data class RearCameraPlan(
         val openCameraId: String,
         val uwPhysicalId: String?,
         val mainPhysicalId: String?,
         val singleRoleIsMain: Boolean,
+        val zoomRatio: Float, // e.g. 0.5f for Samsung One UI logical UW switch!
         val uwOrientation: Int,
         val mainOrientation: Int,
         val uwFovDiag: Double,
@@ -392,13 +833,14 @@ class HeadsetTrackerService : Service() {
                     val mainId = sorted[1]
                     val uwC = manager.getCameraCharacteristics(uwId)
                     val mainC = manager.getCameraCharacteristics(mainId)
-                    val uwFov = computeDiagFov(uwC, 118.0)
+                    val uwFov = computeDiagFov(uwC, 120.0)
                     val mainFov = computeDiagFov(mainC, 78.0)
                     return RearCameraPlan(
                         openCameraId = camId,
                         uwPhysicalId = uwId,
                         mainPhysicalId = mainId,
                         singleRoleIsMain = false,
+                        zoomRatio = 1.0f,
                         uwOrientation = uwC.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                         mainOrientation = mainC.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                         uwFovDiag = uwFov,
@@ -409,36 +851,92 @@ class HeadsetTrackerService : Service() {
             }
         }
 
-        data class BackCam(val id: String, val focal: Float, val fov: Double, val orient: Int)
+        data class BackCam(val id: String, val focal: Float, val fov: Double, val orient: Int, val minZoom: Float)
         val backCams = manager.cameraIdList.mapNotNull { id ->
             try {
                 val c = manager.getCameraCharacteristics(id)
                 if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) return@mapNotNull null
                 val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.0f
-                val fov = computeDiagFov(c, 85.0)
+                val fov = computeDiagFov(c, 82.0)
                 val orient = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                BackCam(id, f, fov, orient)
+                val minZ = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1.0f
+                } else {
+                    1.0f
+                }
+                BackCam(id, f, fov, orient, minZ)
             } catch (_: Exception) {
                 null
             }
-        }.sortedBy { it.focal }
+        }
 
         if (backCams.isEmpty()) throw IllegalStateException("找不到任何後置鏡頭")
 
         val preferMain = config.cameraMode == CameraMode.SINGLE_MAIN
-        val chosen = if (preferMain) backCams.getOrElse(1) { backCams.first() } else backCams.first()
-        val isMain = preferMain || (chosen.fov < 95.0 && backCams.size == 1)
-        val fallbackTag = if (activeSingleFallback) "自動降級單鏡" else "單後鏡"
+        if (preferMain) {
+            val chosen = backCams.firstOrNull { it.fov in 65.0..95.0 } ?: backCams.maxBy { it.focal }
+            return RearCameraPlan(
+                openCameraId = chosen.id,
+                uwPhysicalId = null,
+                mainPhysicalId = null,
+                singleRoleIsMain = true,
+                zoomRatio = 1.0f,
+                uwOrientation = chosen.orient,
+                mainOrientation = chosen.orient,
+                uwFovDiag = chosen.fov,
+                mainFovDiag = chosen.fov,
+                description = String.format(Locale.US, "1.0x 主鏡 (%.0f° · 無EIS)", chosen.fov),
+            )
+        }
+
+        // Prefer a dedicated physical ultrawide ID if Samsung exposes one directly (FOV >= 100 deg)
+        val directUw = backCams.filter { it.fov >= 100.0 }.maxByOrNull { it.fov }
+        if (directUw != null) {
+            return RearCameraPlan(
+                openCameraId = directUw.id,
+                uwPhysicalId = null,
+                mainPhysicalId = null,
+                singleRoleIsMain = false,
+                zoomRatio = 1.0f,
+                uwOrientation = directUw.orient,
+                mainOrientation = directUw.orient,
+                uwFovDiag = directUw.fov,
+                mainFovDiag = directUw.fov,
+                description = String.format(Locale.US, "獨立超廣角 (%.0f° · 無EIS)", directUw.fov),
+            )
+        }
+
+        // Samsung One UI logical zoom fallback: switch rear logical camera to minZoom (0.5x / 0.6x) to engage 123-deg UW sensor!
+        val zoomUw = backCams.minByOrNull { it.minZoom }!!
+        if (zoomUw.minZoom < 0.92f) {
+            val halfRad = Math.toRadians(zoomUw.fov * 0.5)
+            val effFov = min(126.0, Math.toDegrees(2.0 * atan(tan(halfRad) / zoomUw.minZoom.toDouble())))
+            return RearCameraPlan(
+                openCameraId = zoomUw.id,
+                uwPhysicalId = null,
+                mainPhysicalId = null,
+                singleRoleIsMain = false,
+                zoomRatio = zoomUw.minZoom,
+                uwOrientation = zoomUw.orient,
+                mainOrientation = zoomUw.orient,
+                uwFovDiag = effFov,
+                mainFovDiag = effFov,
+                description = String.format(Locale.US, "%.1fx 超廣角 (%.0f° · 無EIS)", zoomUw.minZoom, effFov),
+            )
+        }
+
+        val widest = backCams.minBy { it.focal }
         return RearCameraPlan(
-            openCameraId = chosen.id,
+            openCameraId = widest.id,
             uwPhysicalId = null,
             mainPhysicalId = null,
-            singleRoleIsMain = isMain,
-            uwOrientation = chosen.orient,
-            mainOrientation = chosen.orient,
-            uwFovDiag = chosen.fov,
-            mainFovDiag = chosen.fov,
-            description = String.format(Locale.US, "%s (%s %.0f°)", fallbackTag, if (isMain) "主鏡" else "超廣角", chosen.fov),
+            singleRoleIsMain = widest.fov < 95.0,
+            zoomRatio = 1.0f,
+            uwOrientation = widest.orient,
+            mainOrientation = widest.orient,
+            uwFovDiag = widest.fov,
+            mainFovDiag = widest.fov,
+            description = String.format(Locale.US, "後置廣角 (%.0f° · 無EIS)", widest.fov),
         )
     }
 
@@ -453,6 +951,24 @@ class HeadsetTrackerService : Service() {
             ?: Size(640, 480)
     }
 
+    private fun pickTargetFpsRange(chars: CameraCharacteristics, isHeadset: Boolean): Range<Int>? {
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
+        if (ranges.isEmpty()) return null
+        return if (isHeadset) {
+            // S20 FE HMD: prefer [30, 60] or [60, 60] so hands run ultra-smooth 60fps in lit rooms without pitch-black auto-exposure
+            ranges.firstOrNull { it.upper == 60 && it.lower in 24..30 }
+                ?: ranges.firstOrNull { it.upper == 60 && it.lower == 60 }
+                ?: ranges.filter { it.upper <= 60 }.maxByOrNull { it.upper * 100 + it.lower }
+                ?: ranges.last()
+        } else {
+            // A54 Desk: steady 30fps for low heat and better low-light full-body pose visibility
+            ranges.firstOrNull { it.upper == 30 && it.lower == 30 }
+                ?: ranges.firstOrNull { it.upper == 30 && it.lower >= 15 }
+                ?: ranges.filter { it.upper <= 30 }.maxByOrNull { it.upper * 100 + it.lower }
+                ?: ranges.first()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCameras(allowDual: Boolean) {
         if (isStopping) return
@@ -463,6 +979,7 @@ class HeadsetTrackerService : Service() {
         mainSensorOrientation = plan.mainOrientation
         uwFovDiagDeg = plan.uwFovDiag
         mainFovDiagDeg = plan.mainFovDiag
+        activeLensDesc = plan.description
 
         val isDual = plan.uwPhysicalId != null && plan.mainPhysicalId != null
         val sizeUw = pickYuvSize(manager, plan.uwPhysicalId ?: plan.openCameraId)
@@ -488,9 +1005,8 @@ class HeadsetTrackerService : Service() {
             if (isMainRole) mainReader = reader else uwReader = reader
         }
 
-        val portHint = if (config.computeMode == ComputeMode.PC_OFFLOAD) "TCP ${config.pcVideoPort}" else "UDP ${config.pcUdpPort}"
         updateStatus { copy(running = true, activeModeDesc = plan.description, lastError = null) }
-        updateNotification("${plan.description} | ${config.pcIp} ($portHint)")
+        updateNotification("${plan.description} | ${latestStatus.connectionDesc}")
 
         manager.openCamera(plan.openCameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
@@ -499,7 +1015,7 @@ class HeadsetTrackerService : Service() {
                     return
                 }
                 cameraDevice = device
-                createSession(device, plan)
+                createSession(manager, device, plan)
             }
 
             override fun onDisconnected(device: CameraDevice) {
@@ -525,7 +1041,7 @@ class HeadsetTrackerService : Service() {
         }, cameraHandler)
     }
 
-    private fun createSession(device: CameraDevice, plan: RearCameraPlan) {
+    private fun createSession(manager: CameraManager, device: CameraDevice, plan: RearCameraPlan) {
         val isDual = plan.uwPhysicalId != null && plan.mainPhysicalId != null
         val outputs = mutableListOf<OutputConfiguration>()
         val targets = mutableListOf<Surface>()
@@ -547,6 +1063,12 @@ class HeadsetTrackerService : Service() {
             }
         }
 
+        val chars = try {
+            manager.getCameraCharacteristics(plan.openCameraId)
+        } catch (_: Exception) {
+            null
+        }
+
         val sessionCfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             outputs,
@@ -559,9 +1081,39 @@ class HeadsetTrackerService : Service() {
                     }
                     captureSession = session
                     try {
-                        val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        // Use TEMPLATE_PREVIEW (not TEMPLATE_RECORD) so Samsung One UI doesn't silently engage EIS crop/lag!
+                        val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             targets.forEach { addTarget(it) }
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+
+                            // Turn off OIS if supported so fast head turns don't create optical floating lag
+                            val oisModes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                            if (oisModes != null && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
+                                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                            }
+
+                            // Engage 0.5x ultrawide sensor on Samsung One UI logical rear camera
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && plan.zoomRatio < 0.98f) {
+                                set(CaptureRequest.CONTROL_ZOOM_RATIO, plan.zoomRatio)
+                            }
+
+                            // Set safe AF mode (fixed-focus ultrawide only supports OFF)
+                            val afModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+                            when {
+                                afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                else ->
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                            }
+
+                            // Role-specific FPS range (60fps on HMD S20 FE, steady 30fps on Desk A54)
+                            if (chars != null) {
+                                pickTargetFpsRange(chars, isHeadset = config.mountMode == MountMode.HEADSET)?.let { rng ->
+                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rng)
+                                }
+                            }
                         }
                         session.setRepeatingRequest(req.build(), null, cameraHandler)
                     } catch (e: Exception) {
@@ -574,7 +1126,7 @@ class HeadsetTrackerService : Service() {
                         activeSingleFallback = true
                         device.close()
                         cameraDevice = null
-                        updateStatus { copy(lastError = "此手機不支援雙後鏡同開，已自動降級為單後鏡") }
+                        updateStatus { copy(lastError = "此手機不支援雙後鏡同開，已自動降級為 0.5x 超廣角單鏡") }
                         cameraHandler?.postDelayed({ openCameras(allowDual = false) }, 300)
                     } else if (!isStopping) {
                         updateStatus { copy(lastError = "鏡頭管線設定失敗") }
@@ -608,7 +1160,19 @@ class HeadsetTrackerService : Service() {
         }
 
         if (config.computeMode == ComputeMode.PC_OFFLOAD) {
-            // Mode B: fast YUV -> NV21 -> JPEG -> TCP :8768 to PC (zero MediaPipe load on phone!)
+            // Skip JPEG encoding while PC is offline to keep phone cool & battery-friendly!
+            if (!isPcConnected()) {
+                img.close()
+                netExecutor.execute {
+                    try {
+                        tryOutboundFallbackIfNeeded()
+                    } finally {
+                        busyFlag.set(false)
+                    }
+                }
+                return
+            }
+
             try {
                 val w = img.width
                 val h = img.height
@@ -619,6 +1183,7 @@ class HeadsetTrackerService : Service() {
                 val mountByte: Byte = if (config.mountMode == MountMode.DESK) 1 else 0
                 val flagsByte: Byte = ((if (config.swapHandedness) 1 else 0) or (if (config.flipHorizontal) 2 else 0)).toByte()
                 val fov = (if (isMain) mainFovDiagDeg else uwFovDiagDeg).toFloat()
+                val phoneTsLow32 = (SystemClock.elapsedRealtime() and 0xFFFFFFFFL).toInt()
                 img.close()
 
                 netExecutor.execute {
@@ -627,11 +1192,19 @@ class HeadsetTrackerService : Service() {
                         YuvImage(nv21, ImageFormat.NV21, w, h, null)
                             .compressToJpeg(Rect(0, 0, w, h), config.jpegQuality.coerceIn(35, 90), baos)
                         val jpeg = baos.toByteArray()
-                        sendTcpVideoFrame(roleByte, mountByte, rotCode, flagsByte, fov, jpeg)
-                        recordFrameTick(hands = -1)
-                    } catch (e: Exception) {
-                        closeTcpLocked()
-                        updateStatus { copy(lastError = "連線電腦影像埠 ${config.pcIp}:${config.pcVideoPort} 中...") }
+                        val sub = ByteBuffer.allocate(16 + jpeg.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                            put(roleByte)
+                            put(mountByte)
+                            put(rotCode)
+                            put(flagsByte)
+                            putFloat(fov)
+                            putInt(videoSeq.incrementAndGet().toInt())
+                            putInt(phoneTsLow32)
+                            put(jpeg)
+                        }.array()
+                        if (sendFramed(MSG_VIDEO_JPEG, sub)) {
+                            recordFrameTick(hands = -1, poseOk = null)
+                        }
                     } finally {
                         busyFlag.set(false)
                     }
@@ -644,13 +1217,8 @@ class HeadsetTrackerService : Service() {
             }
         }
 
-        // Mode A: On-device MediaPipe inference -> compact UDP landmarks :8767
+        // ComputeMode.PHONE_EDGE: run strict single model for this role (HMD = Hand ONLY, DESK = Pose ONLY)
         try {
-            val detector = if (isMain) (handLandmarkerMain ?: handLandmarkerUw) else handLandmarkerUw
-            if (detector == null) {
-                busyFlag.set(false)
-                return
-            }
             val bitmap = yuvToReusableRgbBitmap(img, isMain)
             val mpImg = BitmapImageBuilder(bitmap).build()
             val rot = currentRotationDegrees(if (isMain) mainSensorOrientation else uwSensorOrientation)
@@ -660,9 +1228,20 @@ class HeadsetTrackerService : Service() {
             val now = SystemClock.uptimeMillis()
             val ts = tsAtom.updateAndGet { prev -> if (now > prev) now else prev + 1L }
 
-            detector.detectAsync(mpImg, procOpts, ts)
-            if (!isMain && config.mountMode == MountMode.DESK) {
-                poseLandmarkerUw?.detectAsync(mpImg, procOpts, ts)
+            if (config.mountMode == MountMode.DESK) {
+                val pDet = poseLandmarkerUw
+                if (pDet == null) {
+                    busyFlag.set(false)
+                } else {
+                    pDet.detectAsync(mpImg, procOpts, ts)
+                }
+            } else {
+                val hDet = if (isMain) (handLandmarkerMain ?: handLandmarkerUw) else handLandmarkerUw
+                if (hDet == null) {
+                    busyFlag.set(false)
+                } else {
+                    hDet.detectAsync(mpImg, procOpts, ts)
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Frame dispatch error", e)
@@ -670,54 +1249,6 @@ class HeadsetTrackerService : Service() {
         } finally {
             img.close()
         }
-    }
-
-    private fun ensureTcpLocked(): OutputStream? {
-        tcpOut?.let { return it }
-        val now = SystemClock.uptimeMillis()
-        if (now - lastTcpRetryMs < 1200L) return null
-        lastTcpRetryMs = now
-        val sock = Socket()
-        sock.tcpNoDelay = true
-        sock.connect(InetSocketAddress(config.pcIp.trim(), config.pcVideoPort), 1500)
-        tcpSocket = sock
-        tcpOut = sock.getOutputStream()
-        updateStatus { copy(lastError = null) }
-        return tcpOut
-    }
-
-    private fun closeTcpLocked() {
-        try { tcpOut?.close() } catch (_: Exception) {}
-        try { tcpSocket?.close() } catch (_: Exception) {}
-        tcpOut = null
-        tcpSocket = null
-    }
-
-    private fun sendTcpVideoFrame(
-        roleByte: Byte,
-        mountByte: Byte,
-        rotCode: Byte,
-        flagsByte: Byte,
-        fovDiag: Float,
-        jpeg: ByteArray,
-    ) {
-        val out = ensureTcpLocked() ?: return
-        val hdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put('M'.code.toByte())
-            put('P'.code.toByte())
-            put('V'.code.toByte())
-            put('F'.code.toByte())
-            put(roleByte)
-            put(mountByte)
-            put(rotCode)
-            put(flagsByte)
-            putFloat(fovDiag)
-            putInt(videoSeq.incrementAndGet().toInt())
-            putInt(jpeg.size)
-        }.array()
-        out.write(hdr)
-        out.write(jpeg)
-        out.flush()
     }
 
     private fun yuv420ToNv21(image: Image, isMain: Boolean): ByteArray {
@@ -816,8 +1347,9 @@ class HeadsetTrackerService : Service() {
         return bmp
     }
 
-    private fun recordFrameTick(hands: Int) {
+    private fun recordFrameTick(hands: Int, poseOk: Boolean?) {
         if (hands >= 0) currentHands = hands
+        if (poseOk != null) currentPoseDetected = poseOk
         frameCountWindow++
         val now = SystemClock.uptimeMillis()
         if (now - fpsWindowStart >= 1000L) {
@@ -827,38 +1359,77 @@ class HeadsetTrackerService : Service() {
             refreshOverlayVisuals()
         }
         val total = packetCounter.incrementAndGet()
-        if (total % 15L == 0L) {
-            updateStatus { copy(fps = currentFps, detectedHands = max(0, currentHands), packetsSent = total) }
+        if (total == 1L || total % 12L == 0L) {
+            updateStatus {
+                copy(
+                    fps = currentFps,
+                    detectedHands = max(0, currentHands),
+                    poseDetected = currentPoseDetected,
+                    packetsSent = total,
+                )
+            }
         }
     }
 
+    /** DESK + PHONE_EDGE: emits full 33-point body 2D + world 3D landmarks over MPV2 TCP. */
     private fun onPoseResult(result: PoseLandmarkerResult) {
-        if (result.landmarks().isEmpty()) {
-            latestPose2D = null
-            return
+        val hasPose = result.landmarks().isNotEmpty()
+        val payload = JSONObject().apply {
+            put("node_id", config.nodeId)
+            put("role", "desk_phone")
+            put("mount", "desk")
+            put("fovDiagDeg", r2(uwFovDiagDeg))
+            put("fps", max(1, currentFps))
+            put("phoneTsMs", SystemClock.elapsedRealtime())
         }
-        val arr = JSONArray()
-        for (lm in result.landmarks()[0]) {
-            arr.put(JSONArray().apply {
-                put(r4(if (config.flipHorizontal) 1.0f - lm.x() else lm.x()))
-                put(r4(lm.y()))
-                put(r4(lm.z()))
-                put(r4(lm.visibility().orElse(0.9f)))
-            })
+        if (hasPose) {
+            val arr2d = JSONArray()
+            for (lm in result.landmarks()[0]) {
+                arr2d.put(JSONArray().apply {
+                    put(r4(if (config.flipHorizontal) 1.0f - lm.x() else lm.x()))
+                    put(r4(lm.y()))
+                    put(r4(lm.z()))
+                    put(r4(lm.visibility().orElse(0.9f)))
+                })
+            }
+            payload.put("pose2D", arr2d)
+
+            val wList = result.worldLandmarks()
+            if (wList.isNotEmpty() && wList[0].size == 33) {
+                val arr3d = JSONArray()
+                for (wlm in wList[0]) {
+                    arr3d.put(JSONArray().apply {
+                        put(r4(if (config.flipHorizontal) -wlm.x() else wlm.x()))
+                        put(r4(wlm.y()))
+                        put(r4(wlm.z()))
+                    })
+                }
+                payload.put("poseWorld3D", arr3d)
+            }
         }
-        latestPose2D = arr
+
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        netExecutor.execute {
+            if (!isPcConnected()) {
+                tryOutboundFallbackIfNeeded()
+                return@execute
+            }
+            if (sendFramed(MSG_LANDMARKS_JSON, bytes)) {
+                recordFrameTick(hands = 0, poseOk = hasPose)
+            }
+        }
     }
 
+    /** HMD + PHONE_EDGE: emits ultra-low-bandwidth 21-point hand landmarks over MPV2 TCP. */
     private fun onHandResult(result: HandLandmarkerResult, isMain: Boolean) {
         val handCount = result.landmarks().size
         val payload = JSONObject().apply {
+            put("node_id", config.nodeId)
             put("role", if (isMain) "phone_main" else "phone_ultrawide")
             put("mount", config.mountMode.wireValue)
             put("fovDiagDeg", r2(if (isMain) mainFovDiagDeg else uwFovDiagDeg))
             put("fps", max(1, currentFps))
-        }
-        if (!isMain && config.mountMode == MountMode.DESK) {
-            latestPose2D?.let { payload.put("pose2D", it) }
+            put("phoneTsMs", SystemClock.elapsedRealtime())
         }
 
         val worldList = result.worldLandmarks()
@@ -896,14 +1467,12 @@ class HeadsetTrackerService : Service() {
 
         val bytes = payload.toString().toByteArray(Charsets.UTF_8)
         netExecutor.execute {
-            try {
-                val addr = cachedTargetAddr ?: InetAddress.getByName(config.pcIp.trim()).also { cachedTargetAddr = it }
-                udpSocket?.send(DatagramPacket(bytes, bytes.size, addr, config.pcUdpPort))
-                recordFrameTick(hands = handCount)
-            } catch (e: Exception) {
-                if (packetCounter.get() == 0L) {
-                    updateStatus { copy(lastError = "UDP 傳送失敗: ${e.message}") }
-                }
+            if (!isPcConnected()) {
+                tryOutboundFallbackIfNeeded()
+                return@execute
+            }
+            if (sendFramed(MSG_LANDMARKS_JSON, bytes)) {
+                recordFrameTick(hands = handCount, poseOk = null)
             }
         }
     }
@@ -1034,15 +1603,25 @@ class HeadsetTrackerService : Service() {
     private fun refreshOverlayVisuals() {
         mainHandler.post {
             val dotBg = overlayDot?.background as? GradientDrawable
+            val now = SystemClock.uptimeMillis()
             val isOffload = config.computeMode == ComputeMode.PC_OFFLOAD
             val colorHex = when {
+                now < flashUntilMs && !flashColorOverride.isNullOrBlank() -> flashColorOverride!!
                 latestStatus.lastError != null -> "#EF4444"
+                !isPcConnected() -> "#F59E0B"
                 isOffload && currentFps > 0 -> "#38BDF8"
-                currentHands > 0 -> "#10B981"
-                else -> "#F59E0B"
+                currentHands > 0 || currentPoseDetected -> "#10B981"
+                else -> "#14B8A6"
             }
-            dotBg?.setColor(Color.parseColor(colorHex))
-            overlayLabel?.text = if (isOffload) " 電腦算 ${currentFps}fps" else " 手機算 ${currentFps}fps·${currentHands}手"
+            try {
+                dotBg?.setColor(Color.parseColor(colorHex))
+            } catch (_: Exception) {}
+            overlayLabel?.text = when {
+                !isPcConnected() -> " 等電腦連入"
+                isOffload -> " 電腦算 ${currentFps}fps"
+                config.mountMode == MountMode.DESK -> " 桌面 ${currentFps}fps"
+                else -> " 手追 ${currentFps}fps·${currentHands}手"
+            }
         }
     }
 
@@ -1057,7 +1636,7 @@ class HeadsetTrackerService : Service() {
 
     private fun ensureNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(CHANNEL_ID, "MediaPipe VR 背景手部追蹤", NotificationManager.IMPORTANCE_LOW).apply {
+        val ch = NotificationChannel(CHANNEL_ID, "MediaPipe VR 節點追蹤", NotificationManager.IMPORTANCE_LOW).apply {
             setSound(null, null)
             enableVibration(false)
         }
@@ -1075,7 +1654,7 @@ class HeadsetTrackerService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("MediaPipe VR v${BuildConfig.VERSION_NAME}")
+            .setContentTitle("MediaPipe VR v${BuildConfig.VERSION_NAME} [${config.nodeId}]")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openPi)
@@ -1101,8 +1680,6 @@ class HeadsetTrackerService : Service() {
         try { mainReader?.close() } catch (_: Exception) {}
         captureSession = null; cameraDevice = null; uwReader = null; mainReader = null
         closeLandmarkers()
-        try { udpSocket?.close() } catch (_: Exception) {}
-        udpSocket = null
         cameraThread?.quitSafely()
         cameraThread = null; cameraHandler = null
         uwBusy.set(false); mainBusy.set(false)
@@ -1110,16 +1687,33 @@ class HeadsetTrackerService : Service() {
 
     override fun onDestroy() {
         isStopping = true
-        try { ctrlSocket?.close() } catch (_: Exception) {}
-        ctrlSocket = null
-        netExecutor.execute { closeTcpLocked() }
+        try { ctrlUdpSocket?.close() } catch (_: Exception) {}
+        ctrlUdpSocket = null
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+        synchronized(connLock) { closeActiveSocketLocked() }
         teardownCameraAndModels()
         removeFloatingOverlay()
+        try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+        tts = null; ttsReady = false
+        try { toneGen?.release() } catch (_: Exception) {}
+        toneGen = null
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
         netExecutor.shutdownNow()
         ctrlExecutor.shutdownNow()
-        updateStatus { copy(running = false, activeModeDesc = "已停止", fps = 0, detectedHands = 0) }
+        updateStatus {
+            copy(
+                running = false,
+                pcConnected = false,
+                connectedPcIp = null,
+                activeModeDesc = "已停止",
+                connectionDesc = "未連線",
+                fps = 0,
+                detectedHands = 0,
+                poseDetected = false,
+            )
+        }
         super.onDestroy()
     }
 
@@ -1127,9 +1721,17 @@ class HeadsetTrackerService : Service() {
         private const val TAG = "MPVRHeadsetSvc"
         private const val CHANNEL_ID = "mpvr_tracker_ch"
         private const val NOTIF_ID = 4201
-        private const val CTRL_UDP_PORT = 8769
+        const val CTRL_UDP_PORT = 8769
+        private const val MPV2_HEADER_SIZE = 12
+        private const val MSG_HELLO_JSON = 1
+        private const val MSG_LANDMARKS_JSON = 2
+        private const val MSG_VIDEO_JPEG = 3
+        private const val MSG_CONTROL_JSON = 4
+        private const val MSG_PONG_JSON = 5
+
         const val ACTION_START = "com.mediapipevr.dualcam.START"
         const val ACTION_STOP = "com.mediapipevr.dualcam.STOP"
+        const val ACTION_TEST_FEEDBACK = "com.mediapipevr.dualcam.TEST_FEEDBACK"
 
         @Volatile
         var latestStatus: TrackerStatus = TrackerStatus()
@@ -1142,6 +1744,54 @@ class HeadsetTrackerService : Service() {
             val next = latestStatus.transform()
             latestStatus = next
             onStatusChanged?.invoke(next)
+        }
+
+        fun getLocalLanIps(): List<String> {
+            val out = mutableListOf<String>()
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
+                for (ni in ifaces) {
+                    if (!ni.isUp || ni.isLoopback) continue
+                    val n = ni.name.lowercase(Locale.US)
+                    if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp") || n.startsWith("tun") || n.startsWith("dummy")) continue
+                    for (ia in ni.interfaceAddresses) {
+                        val addr = ia.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                                out.add("$ip (${ni.name})")
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            return out
+        }
+
+        fun getDirectedBroadcasts(): List<InetAddress> {
+            val targets = linkedSetOf<InetAddress>()
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return targets.toList()
+                for (ni in ifaces) {
+                    if (!ni.isUp || ni.isLoopback) continue
+                    val n = ni.name.lowercase(Locale.US)
+                    if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp") || n.startsWith("tun")) continue
+                    for (ia in ni.interfaceAddresses) {
+                        val addr = ia.address
+                        val bcast = ia.broadcast
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && bcast != null) {
+                            targets.add(bcast)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                targets.add(InetAddress.getByName("255.255.255.255"))
+            } catch (_: Exception) {
+            }
+            return targets.toList()
         }
     }
 }

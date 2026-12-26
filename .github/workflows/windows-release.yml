@@ -195,11 +195,12 @@ jobs:
             --notes "## MediaPipe VR Studio v${BASE} (Build #${GITHUB_RUN_NUMBER})
 
           ### 下載項目
-          - **Windows 原生桌面版 + SteamVR 驅動**：\`MediaPipeVRStudio-v${BASE}-b${GITHUB_RUN_NUMBER}-win64.zip\`（免瀏覽器，內含一鍵安裝／診斷 SteamVR 驅動）
-          - **Android 頭顯手追 App**：\`MediaPipeVR-HeadsetTracker-v${BASE}-b${GITHUB_RUN_NUMBER}.apk\`（固定正式金鑰簽署＋遞增 versionCode，之後新版本可直接覆蓋更新免先刪除）
+          - **Windows 原生桌面版 + SteamVR 驅動**：\`MediaPipeVRStudio-v${BASE}-b${GITHUB_RUN_NUMBER}-win64.zip\`（免瀏覽器，內含一鍵安裝／診斷 SteamVR 驅動與一鍵防火牆放行）
+          - **Android 多節點追蹤 App**：\`MediaPipeVR-HeadsetTracker-v${BASE}-b${GITHUB_RUN_NUMBER}.apk\`（固定正式金鑰簽署＋遞增 versionCode，可直接覆蓋更新免先刪除）
 
-          ### 主要功能
-          - 全原生 Windows 桌面視窗（不開網頁），即時顯示 SteamVR 驅動 90Hz 心跳、Trinus HMD 狀態與即時鏡頭畫面
-          - 支援 **「手機傳畫面給電腦算（手機低溫）」** ⇄ **「手機算完傳座標（省頻寬）」** 雙端即時切換
-          - SteamVR 驅動採用原生 Index (\`knuckles\`) 設定檔，支援 SteamVR Dashboard 點擊與 VRChat 31 指骨
-          - 預設 **中指＋拇指捏合** 為主按鍵（含防誤觸差值與去抖動）"
+          ### v2.0 核心架構升級
+          - **雙機多節點分工**：同一個 APK 支援 **頭顯手追節點 HMD（推薦 S20 FE：0.5x 超廣角 60fps 專攻雙手）** 與 **桌面全身基地台 Desk（推薦 A54：5GHz 熱點＋0.5x 超廣角 30fps 全身）** 同時連線不互蓋
+          - **免填 IP 反向直連（專治熱點防火牆）**：電腦自動掃描熱點閘道與區網 ARP 鄰居，主動向外連入兩支手機 \`:8770\`，完全繞過 Windows 公用網路入站防火牆
+          - **三星 One UI 深度優化**：支援 \`CONTROL_ZOOM_RATIO\` 直開 \`0.5x 123°\` 超廣角、改用 \`TEMPLATE_PREVIEW\` 關閉 EIS/OIS 防裁切與低延遲
+          - **無電腦喇叭回饋（AG32C 友善）**：10 秒倒數自動空間校正與 VR 內盲歸零（雙手無名指＋小指捏合 2.5 秒），由頭顯手機直接播報中文語音、提示音並震動提醒
+          - **高低斜對角雙目立體 FBT ＋ 視野外手臂接管**：3 秒免棋盤格校正 C300＋A54 高低位置、60Hz＋30Hz 異步環狀緩衝對齊，手離開頭顯視野時平滑交由外置雙目接管不斷手"
