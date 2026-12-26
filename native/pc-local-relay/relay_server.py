@@ -166,9 +166,16 @@ async def handle_phone_dualcam_bus(ws: WebSocketServerProtocol) -> None:
 
 
 class PhoneUDPProtocol(asyncio.DatagramProtocol):
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+
     def datagram_received(self, data: bytes, addr) -> None:
         try:
             text = data.decode("utf-8")
+            if text.startswith("MPVR_DISCOVER"):
+                if getattr(self, "transport", None) is not None:
+                    self.transport.sendto(f"MPVR_HERE:{PHONE_UDP_PORT}".encode("utf-8"), addr)
+                return
             json.loads(text)
             for sub in list(ai_studio_phone_subscribers):
                 asyncio.create_task(sub.send(text))

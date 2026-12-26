@@ -26,6 +26,8 @@ export interface CameraObservation {
   role: CameraRole;
   timestampMs: number;
   fps: number;
+  mount?: 'headset' | 'desk';
+  fovDiagDeg?: number;
   pose2D: Landmark2D[] | null; // 33 MediaPipe Pose landmarks
   poseWorld3D: Vec3[] | null; // 33 MediaPipe World landmarks (meters, hip-centered)
   leftHand2D: Landmark2D[] | null; // 21 MediaPipe Hand landmarks
@@ -136,6 +138,10 @@ export interface PinchMetrics {
   pinkyPinched: boolean;
   curlValues: [number, number, number, number, number]; // [thumb..pinky] 0..1
   joystickXY: [number, number]; // Optional pinch-drag locomotion vector [-1..1]
+  // Discrete button outputs (anti-false-trigger gated)
+  clickPressed: boolean; // Primary button (trigger click) — default thumb + MIDDLE pinch
+  buttonA: boolean; // Ring tap (short pinch, no drag)
+  buttonB: boolean; // Pinky pinch
 }
 
 export interface SolvedHand {
@@ -174,6 +180,7 @@ export interface SolvedVRFrame {
   leftHand: SolvedHand;
   rightHand: SolvedHand;
   trackers: VirtualTrackerPose[]; // 7 FBT trackers
+  handsHeadRelative?: boolean; // true when hand base poses are in HMD space (phone-in-headset cameras)
 }
 
 export interface StudioTuningConfig {
@@ -202,9 +209,16 @@ export interface StudioTuningConfig {
   pinchReleaseMm: number; // Hysteresis release default 34mm
   wristPitchOffsetDeg: number;
 
+  // Pinch Buttons (default: thumb + middle = primary click, avoids index-pinch false triggers)
+  clickPinchFinger: 'middle' | 'index';
+  pinchButtonsInSkeletalMode: boolean; // Emit click / A / B / joystick even in pure skeletal mode
+  clickExclusiveMarginMm: number; // Chosen finger must be this much closer to thumb than the other finger
+  clickHoldMs: number; // Debounce: pinch must hold this long before press fires
+
   // SteamVR & Trinus Output Mode
   steamvrWsUrl: string; // Default ws://127.0.0.1:8765
   handTrackingMode: 'pure_skeletal_full' | 'legacy_controller_emulation';
+  handSource: 'auto' | 'external_cameras' | 'hmd_phone'; // hmd_phone = phone-in-headset egocentric hands
   fbtTrackerMode: '3_point' | '5_point' | '7_point';
   enableTrinusHead6DoF: boolean;
 }

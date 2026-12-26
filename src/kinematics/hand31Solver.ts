@@ -46,11 +46,24 @@ export class SteamVRHand31Solver {
 
   private pinchAnchorPos: Vec3 | null = null;
 
+  // Primary click (thumb + middle by default) with exclusivity + hold debounce
+  private clickCandidateSinceMs: number | null = null;
+  private clickPressed = false;
+  // Ring: tap = A button, hold + drag = joystick
+  private ringDownMs: number | null = null;
+  private ringMaxTravel = 0;
+  private buttonAUntilMs = 0;
+
   constructor(private readonly side: 'left' | 'right') {}
 
   reset(): void {
     this.boneRotFilters.forEach((f) => f.reset());
     this.pinchAnchorPos = null;
+    this.clickCandidateSinceMs = null;
+    this.clickPressed = false;
+    this.ringDownMs = null;
+    this.ringMaxTravel = 0;
+    this.buttonAUntilMs = 0;
   }
 
   solve(
@@ -61,6 +74,9 @@ export class SteamVRHand31Solver {
   ): SolvedHand {
     if (!joints21 || joints21.length < 21) {
       this.pinchAnchorPos = null;
+      this.clickCandidateSinceMs = null;
+      this.clickPressed = false;
+      this.ringDownMs = null;
       return this.buildUntrackedHand();
     }
 
@@ -260,7 +276,7 @@ export class SteamVRHand31Solver {
     }
 
     // 4. Compute Pinch Distances (mm), Finger Curl (0..1), and Optional Pinch-Drag Virtual Joystick
-    const pinch = this.computePinchAndGestures(joints21, palmForward, cfg);
+    const pinch = this.computePinchAndGestures(joints21, palmForward, cfg, timestampMs);
 
     return {
       tracked: true,
@@ -277,7 +293,8 @@ export class SteamVRHand31Solver {
   private computePinchAndGestures(
     j: Vec3[],
     palmForward: Vec3,
-    cfg: StudioTuningConfig
+    cfg: StudioTuningConfig,
+    nowMs: number
   ): PinchMetrics {
     const thumbTip = j[4];
     const indexMm = vDist(thumbTip, j[8]) * 1000;
@@ -312,20 +329,53 @@ export class SteamVRHand31Solver {
       calcCurl(j[17], j[18], j[20]),
     ];
 
-    // Pinch-and-drag virtual joystick (when middle finger pinched, drag wrist in X/Z plane up to 12cm)
+    // ---- Primary click: thumb + MIDDLE (default) ----
+    // Index pinch is easy to trigger by accident (relaxed hand / pointing), so the click uses the
+    // middle finger and is only accepted when it is clearly the finger touching the thumb.
+    const useMiddle = cfg.clickPinchFinger !== 'index';
+    const clickMm = useMiddle ? middleMm : indexMm;
+    const otherMm = useMiddle ? indexMm : middleMm;
+    const clickHyst = useMiddle ? this.prevPinchState.middle : this.prevPinchState.index;
+    const exclusive = otherMm - clickMm >= cfg.clickExclusiveMarginMm;
+
+    if (!this.clickPressed) {
+      if (clickHyst && exclusive) {
+        if (this.clickCandidateSinceMs === null) this.clickCandidateSinceMs = nowMs;
+        if (nowMs - this.clickCandidateSinceMs >= cfg.clickHoldMs) this.clickPressed = true;
+      } else {
+        this.clickCandidateSinceMs = null;
+      }
+    } else if (!clickHyst) {
+      // Release purely by hysteresis distance (no exclusivity needed) so drags don't stutter
+      this.clickPressed = false;
+      this.clickCandidateSinceMs = null;
+    }
+
+    // ---- Ring: short tap = A, hold + drag = joystick ----
     let joystickXY: [number, number] = [0, 0];
-    if (this.prevPinchState.middle) {
-      if (!this.pinchAnchorPos) {
+    if (this.prevPinchState.ring && !this.clickPressed) {
+      if (this.ringDownMs === null || !this.pinchAnchorPos) {
+        this.ringDownMs = nowMs;
+        this.ringMaxTravel = 0;
         this.pinchAnchorPos = [...j[0]];
       } else {
         const dx = (j[0][0] - this.pinchAnchorPos[0]) / 0.12;
         const dz = -(j[0][2] - this.pinchAnchorPos[2]) / 0.12; // -Z forward => +Y joystick forward
-        joystickXY = [
-          Math.max(-1, Math.min(1, dx)),
-          Math.max(-1, Math.min(1, dz)),
-        ];
+        this.ringMaxTravel = Math.max(this.ringMaxTravel, Math.hypot(dx, dz));
+        // 15% deadzone so a resting ring pinch never drifts the stick
+        const mag = Math.hypot(dx, dz);
+        if (mag > 0.15) {
+          joystickXY = [Math.max(-1, Math.min(1, dx)), Math.max(-1, Math.min(1, dz))];
+        }
       }
     } else {
+      if (this.ringDownMs !== null) {
+        const heldMs = nowMs - this.ringDownMs;
+        if (heldMs < 350 && this.ringMaxTravel < 0.15) {
+          this.buttonAUntilMs = nowMs + 120; // short pulse
+        }
+      }
+      this.ringDownMs = null;
       this.pinchAnchorPos = null;
     }
 
@@ -340,6 +390,9 @@ export class SteamVRHand31Solver {
       pinkyPinched: this.prevPinchState.pinky,
       curlValues,
       joystickXY,
+      clickPressed: this.clickPressed,
+      buttonA: nowMs < this.buttonAUntilMs,
+      buttonB: this.prevPinchState.pinky && !this.clickPressed,
     };
   }
 
@@ -372,6 +425,9 @@ export class SteamVRHand31Solver {
         pinkyPinched: false,
         curlValues: [0, 0, 0, 0, 0],
         joystickXY: [0, 0],
+        clickPressed: false,
+        buttonA: false,
+        buttonB: false,
       },
       activeCameras: 0,
     };

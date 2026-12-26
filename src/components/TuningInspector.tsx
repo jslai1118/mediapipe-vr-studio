@@ -312,6 +312,23 @@ export const TuningInspector: React.FC<Props> = ({
                 />
               </div>
 
+              <div className="slider-field">
+                <div className="slider-label-row">
+                  <span>手部追蹤來源（手機戴在頭顯內 vs 放桌上）</span>
+                </div>
+                <select
+                  id="select-hand-source"
+                  value={config.handSource}
+                  onChange={(e) =>
+                    onChange({ handSource: e.target.value as StudioTuningConfig['handSource'] })
+                  }
+                >
+                  <option value="auto">自動（手機頭顯模式優先，C300 負責全身 FBT）</option>
+                  <option value="hmd_phone">強制手機頭顯第一人稱手追（跟隨 Trinus 轉頭）</option>
+                  <option value="external_cameras">強制桌面三鏡頭外部 DLT（手機放桌上）</option>
+                </select>
+              </div>
+
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
                 <button
                   id="btn-open-charuco"
@@ -451,7 +468,42 @@ export const TuningInspector: React.FC<Props> = ({
 
               <div className="slider-field">
                 <div className="slider-label-row">
-                  <span>捏合觸發距離閾值 (Thumb-Index Pinch)</span>
+                  <span>主按鍵捏合手指（預設中指＋拇指，避免食指誤觸）</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    id="btn-click-middle"
+                    type="button"
+                    className={`btn btn-sm ${config.clickPinchFinger !== 'index' ? 'btn-primary' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => onChange({ clickPinchFinger: 'middle' })}
+                  >
+                    中指＋拇指
+                  </button>
+                  <button
+                    id="btn-click-index"
+                    type="button"
+                    className={`btn btn-sm ${config.clickPinchFinger === 'index' ? 'btn-primary' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => onChange({ clickPinchFinger: 'index' })}
+                  >
+                    食指＋拇指 (VP)
+                  </button>
+                </div>
+                <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 11, marginTop: 6 }}>
+                  <input
+                    id="chk-pinch-buttons"
+                    type="checkbox"
+                    checked={config.pinchButtonsInSkeletalMode}
+                    onChange={(e) => onChange({ pinchButtonsInSkeletalMode: e.target.checked })}
+                  />
+                  純骨架模式也送出捏合按鍵（主鍵 / 無名指點按=A / 小指=B / 無名指捏住拖曳=搖桿）
+                </label>
+              </div>
+
+              <div className="slider-field">
+                <div className="slider-label-row">
+                  <span>捏合觸發距離閾值</span>
                   <span className="slider-val">{config.pinchActivateMm} mm</span>
                 </div>
                 <input
@@ -467,6 +519,38 @@ export const TuningInspector: React.FC<Props> = ({
                       pinchReleaseMm: Number(e.target.value) + 10,
                     })
                   }
+                />
+              </div>
+
+              <div className="slider-field">
+                <div className="slider-label-row">
+                  <span>防誤觸：主指需比另一指更靠近拇指</span>
+                  <span className="slider-val">{config.clickExclusiveMarginMm} mm</span>
+                </div>
+                <input
+                  id="slider-click-margin"
+                  type="range"
+                  min={0}
+                  max={25}
+                  step={1}
+                  value={config.clickExclusiveMarginMm}
+                  onChange={(e) => onChange({ clickExclusiveMarginMm: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="slider-field">
+                <div className="slider-label-row">
+                  <span>防誤觸：按住多久才算按下</span>
+                  <span className="slider-val">{config.clickHoldMs} ms</span>
+                </div>
+                <input
+                  id="slider-click-hold"
+                  type="range"
+                  min={0}
+                  max={200}
+                  step={5}
+                  value={config.clickHoldMs}
+                  onChange={(e) => onChange({ clickHoldMs: Number(e.target.value) })}
                 />
               </div>
 

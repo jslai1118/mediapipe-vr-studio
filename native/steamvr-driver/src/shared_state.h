@@ -15,6 +15,11 @@ enum MPVRFlags : uint32_t {
     MPVR_FLAG_RIGHT_TRACKED     = (1u << 1),
     MPVR_FLAG_LEGACY_EMULATION  = (1u << 2),
     MPVR_FLAG_TRINUS_HEAD_6DOF  = (1u << 3),
+    // Hand base poses are relative to the HMD (phone-in-headset egocentric camera);
+    // the driver composes them with the live SteamVR HMD pose (Trinus IMU rotation).
+    MPVR_FLAG_HANDS_HEAD_RELATIVE = (1u << 4),
+    // Pure skeletal mode still emits the gated pinch buttons (thumb+middle click, ring tap A, pinky B, ring-drag stick)
+    MPVR_FLAG_PINCH_BUTTONS     = (1u << 5),
 };
 
 struct MPVRBoneTransform {

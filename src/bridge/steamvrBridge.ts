@@ -10,7 +10,8 @@ import { SolvedHand, SolvedVRFrame, StudioTuningConfig } from '../types/vr';
  *   [0..3]    uint32 magic    = 0x56524D50 ("MPVR" little-endian)
  *   [4..7]    uint32 version  = 1
  *   [8..11]   uint32 sequence
- *   [12..15]  uint32 flags    (bit0: leftTracked, bit1: rightTracked, bit2: legacyEmulation, bit3: trinusHead6DoF)
+ *   [12..15]  uint32 flags    (bit0: leftTracked, bit1: rightTracked, bit2: legacyEmulation, bit3: trinusHead6DoF,
+ *                              bit4: handsHeadRelative (phone-in-HMD), bit5: pinchButtons in skeletal mode)
  *   [16..2091] float32[519]:
  *     - [0..2]     head6DoF (x, y, z)
  *     - [3..232]   leftHand (basePos[3], baseQuat[4], bones31 * (pos[3]+quat[4])[217], legacyInputs[6])
@@ -30,10 +31,13 @@ export function serializeVRFrameToBinary(
   const view = new DataView(buffer);
 
   let flags = 0;
+  const legacy = cfg.handTrackingMode === 'legacy_controller_emulation';
   if (frame.leftHand.tracked) flags |= 1 << 0;
   if (frame.rightHand.tracked) flags |= 1 << 1;
   if (cfg.handTrackingMode === 'legacy_controller_emulation') flags |= 1 << 2;
   if (cfg.enableTrinusHead6DoF) flags |= 1 << 3;
+  if (frame.handsHeadRelative) flags |= 1 << 4;
+  if (cfg.pinchButtonsInSkeletalMode) flags |= 1 << 5;
 
   view.setUint32(0, PACKET_MAGIC, true);
   view.setUint32(4, PACKET_VERSION, true);
@@ -71,15 +75,15 @@ export function serializeVRFrameToBinary(
     }
 
     // Legacy Controller Emulation Channels (6 floats: trigger, grip, btnA, btnB, joyX, joyY)
-    const triggerVal = hand.pinch.indexPinched
-      ? 1.0
-      : Math.max(0, Math.min(1, (45 - hand.pinch.indexMm) / 25));
-    const gripAvg =
-      (hand.pinch.curlValues[2] + hand.pinch.curlValues[3] + hand.pinch.curlValues[4]) / 3;
+    // Primary click = gated thumb+middle pinch (binary: no analog index-pinch ramp -> no accidental half-presses)
+    const triggerVal = hand.pinch.clickPressed ? 1.0 : 0.0;
+    const gripAvg = legacy
+      ? (hand.pinch.curlValues[2] + hand.pinch.curlValues[3] + hand.pinch.curlValues[4]) / 3
+      : 0.0;
     floats[offset++] = triggerVal;
     floats[offset++] = gripAvg;
-    floats[offset++] = hand.pinch.ringPinched ? 1.0 : 0.0;
-    floats[offset++] = hand.pinch.pinkyPinched ? 1.0 : 0.0;
+    floats[offset++] = hand.pinch.buttonA ? 1.0 : 0.0;
+    floats[offset++] = hand.pinch.buttonB ? 1.0 : 0.0;
     floats[offset++] = hand.pinch.joystickXY[0];
     floats[offset++] = hand.pinch.joystickXY[1];
   };

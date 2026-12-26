@@ -1,4 +1,4 @@
-name: Build Windows EXE + SteamVR Driver
+name: Build Windows EXE + SteamVR Driver + Android APK
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: release-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -77,21 +77,77 @@ jobs:
           name: MediaPipeVRStudio-win64
           path: MediaPipeVRStudio-win64.zip
 
-      # main push -> rolling "latest" prerelease; v* tag -> versioned release
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Download MediaPipe .task models
+        run: |
+          mkdir -p native/android-dualcam-sender/app/src/main/assets
+          curl -fsSL -o native/android-dualcam-sender/app/src/main/assets/hand_landmarker.task \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          curl -fsSL -o native/android-dualcam-sender/app/src/main/assets/pose_landmarker_lite.task \
+            https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+          ls -lh native/android-dualcam-sender/app/src/main/assets/
+
+      - name: Build Android APK
+        working-directory: native/android-dualcam-sender
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../../MediaPipeVR-HeadsetTracker.apk
+          ls -lh ../../MediaPipeVR-HeadsetTracker.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MediaPipeVR-HeadsetTracker-apk
+          path: MediaPipeVR-HeadsetTracker.apk
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
       - name: Publish rolling release (latest)
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --cleanup-tag -y 2>$null
-          $global:LASTEXITCODE = 0
-          gh release create latest MediaPipeVRStudio-win64.zip `
-            --target $env:GITHUB_SHA --prerelease `
-            --title "Latest build ($($env:GITHUB_SHA.Substring(0,7)))" `
-            --notes "自動打包：MediaPipeVRStudio.exe（本機調試台 + SteamVR/Trinus 橋接）+ mediapipe_vr SteamVR 驅動 + install_driver.bat"
+          gh release delete latest --cleanup-tag -y -R "${{ github.repository }}" 2>/dev/null || true
+          gh release create latest \
+            release-assets/MediaPipeVRStudio-win64.zip \
+            release-assets/MediaPipeVR-HeadsetTracker.apk \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" --prerelease \
+            --title "Latest build (${GITHUB_SHA:0:7})" \
+            --notes "自動打包：
+          - **MediaPipeVRStudio-win64.zip**：Windows 本機調試台 + SteamVR 31骨/FBT 驅動 + install_driver.bat
+          - **MediaPipeVR-HeadsetTracker.apk**：Android 頭顯背景手追 App（含前景相機服務 + 懸浮點防後台停鏡頭 + 自動雙鏡/單鏡降級，支援搭配 Trinus VR，預設中指＋拇指捏合為主按鍵）"
 
       - name: Publish tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME MediaPipeVRStudio-win64.zip --title $env:GITHUB_REF_NAME --generate-notes
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/MediaPipeVRStudio-win64.zip \
+            release-assets/MediaPipeVR-HeadsetTracker.apk \
+            -R "${{ github.repository }}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

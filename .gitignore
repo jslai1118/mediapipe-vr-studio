@@ -8,3 +8,7 @@ build/
 *.tsbuildinfo
 .DS_Store
 web-dist
+
+.gradle/
+*.apk
+native/android-dualcam-sender/app/src/main/assets/*.task

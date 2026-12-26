@@ -269,15 +269,16 @@ export const ThreeSkeletonViewport: React.FC<Props> = ({
 
       const pArr = vis.pinchLine.geometry.attributes.position.array as Float32Array;
       const tTip = hand.bones[5].worldPosition;
-      const iTip = hand.bones[10].worldPosition;
+      const clickTipIdx = configRef.current.clickPinchFinger === 'index' ? 10 : 15;
+      const cTip = hand.bones[clickTipIdx].worldPosition;
       pArr[0] = tTip[0];
       pArr[1] = tTip[1];
       pArr[2] = tTip[2];
-      pArr[3] = iTip[0];
-      pArr[4] = iTip[1];
-      pArr[5] = iTip[2];
+      pArr[3] = cTip[0];
+      pArr[4] = cTip[1];
+      pArr[5] = cTip[2];
       vis.pinchLine.geometry.attributes.position.needsUpdate = true;
-      vis.pinchMat.color.setHex(hand.pinch.indexPinched ? 0xf59e0b : 0x475569);
+      vis.pinchMat.color.setHex(hand.pinch.clickPressed ? 0xf59e0b : 0x475569);
     };
 
     let animId = 0;
@@ -330,17 +331,22 @@ export const ThreeSkeletonViewport: React.FC<Props> = ({
           );
         });
 
-        // Update Left & Right 31-bone Hands
+        // Update Left & Right 31-bone Hands (offset visually by HMD head pos when phone is mounted on headset)
+        const hOff: [number, number, number] = frame.handsHeadRelative
+          ? frame.headPosition6DoF
+          : [0, 0, 0];
+        leftHandVis.group.position.set(hOff[0], hOff[1], hOff[2]);
+        rightHandVis.group.position.set(hOff[0], hOff[1], hOff[2]);
         updateHandMesh(leftHandVis, frame.leftHand);
         updateHandMesh(rightHandVis, frame.rightHand);
 
         // Smoothly follow hand closeup target when in left_hand or right_hand preset
         if (presetRef.current === 'left_hand' && frame.leftHand.tracked) {
           const w = frame.leftHand.bones[9].worldPosition;
-          controls.target.lerp(new THREE.Vector3(w[0], w[1], w[2]), 0.14);
+          controls.target.lerp(new THREE.Vector3(w[0] + hOff[0], w[1] + hOff[1], w[2] + hOff[2]), 0.14);
         } else if (presetRef.current === 'right_hand' && frame.rightHand.tracked) {
           const w = frame.rightHand.bones[9].worldPosition;
-          controls.target.lerp(new THREE.Vector3(w[0], w[1], w[2]), 0.14);
+          controls.target.lerp(new THREE.Vector3(w[0] + hOff[0], w[1] + hOff[1], w[2] + hOff[2]), 0.14);
         }
       }
 

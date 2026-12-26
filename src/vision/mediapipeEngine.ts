@@ -86,16 +86,39 @@ export class MediaPipeWebVisionEngine {
         try {
           const payload = JSON.parse(String(ev.data));
           if (payload.role === 'phone_ultrawide' || payload.role === 'phone_main') {
+            const mount: 'headset' | 'desk' = payload.mount === 'desk' ? 'desk' : 'headset';
+            const parse2D = (arr: unknown): Landmark2D[] | null => {
+              if (!Array.isArray(arr)) return null;
+              return arr.map((item: any) =>
+                Array.isArray(item)
+                  ? { u: Number(item[0]), v: Number(item[1]), zRel: Number(item[2] ?? 0), visibility: Number(item[3] ?? 0.96) }
+                  : { u: Number(item.u), v: Number(item.v), zRel: Number(item.zRel ?? 0), visibility: Number(item.visibility ?? 0.96) }
+              );
+            };
+            const parseWorld3D = (arr: unknown): Vec3[] | null => {
+              if (!Array.isArray(arr)) return null;
+              // MediaPipe world coords: +X right, +Y down, +Z away from camera
+              // Headset rear cam looks -Z (HMD space): [+x, -y, -z] (proper SO(3) rotation)
+              // Desk cam facing user (+Z SteamVR): [-x, -y, +z] (proper SO(3) rotation)
+              return arr.map((item: any) => {
+                const x = Number(Array.isArray(item) ? item[0] : item.x);
+                const y = Number(Array.isArray(item) ? item[1] : item.y);
+                const z = Number(Array.isArray(item) ? item[2] : item.z);
+                return mount === 'headset' ? [x, -y, -z] : [-x, -y, z];
+              });
+            };
             this.remotePhoneObs.set(payload.role, {
               role: payload.role,
               timestampMs: performance.now(),
-              fps: payload.fps ?? 60,
-              pose2D: payload.pose2D ?? null,
-              poseWorld3D: payload.poseWorld3D ?? null,
-              leftHand2D: payload.leftHand2D ?? null,
-              leftHandWorld3D: null,
-              rightHand2D: payload.rightHand2D ?? null,
-              rightHandWorld3D: null,
+              fps: payload.fps ?? 30,
+              mount,
+              fovDiagDeg: typeof payload.fovDiagDeg === 'number' ? payload.fovDiagDeg : undefined,
+              pose2D: parse2D(payload.pose2D),
+              poseWorld3D: parseWorld3D(payload.poseWorld3D),
+              leftHand2D: parse2D(payload.leftHand2D),
+              leftHandWorld3D: parseWorld3D(payload.leftHandWorld3D),
+              rightHand2D: parse2D(payload.rightHand2D),
+              rightHandWorld3D: parseWorld3D(payload.rightHandWorld3D),
             });
           }
         } catch {
@@ -220,6 +243,17 @@ export class MediaPipeWebVisionEngine {
       }
     }
 
+    return map;
+  }
+
+  /** Returns fresh phone observations even when no PC webcam is active (headset-only hand tracking). */
+  getFreshPhoneObservations(timestampMs: number): Map<CameraRole, CameraObservation> {
+    const map = new Map<CameraRole, CameraObservation>();
+    for (const [role, obs] of this.remotePhoneObs.entries()) {
+      if (timestampMs - obs.timestampMs < 250) {
+        map.set(role, obs);
+      }
+    }
     return map;
   }
 }

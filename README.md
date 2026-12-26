@@ -13,11 +13,16 @@
 |---|---|
 | 線上調試台（GitHub Pages，每次 push 自動部署） | https://jslai1118.github.io/mediapipe-vr-studio/ |
 | Windows 一鍵包（GitHub Actions 自動打包） | [Releases ➔ latest ➔ `MediaPipeVRStudio-win64.zip`](https://github.com/jslai1118/mediapipe-vr-studio/releases/tag/latest) |
+| Android 頭顯手追 App（GitHub Actions 自動打包） | [Releases ➔ latest ➔ `MediaPipeVR-HeadsetTracker.apk`](https://github.com/jslai1118/mediapipe-vr-studio/releases/tag/latest) |
 
-Windows 一鍵包內容：
-* `MediaPipeVRStudio.exe`：免裝 Python／Node。雙擊即開啟 **本機調試台 http://127.0.0.1:5173**（內建網頁，不受 HTTPS 混合內容限制）＋ SteamVR 共享記憶體橋接 `ws://127.0.0.1:8765` ＋ 手機雙鏡接收 `:8766 / UDP :8767`。
-* `mediapipe_vr/`：已編譯好的 SteamVR 驅動（`bin/win64/driver_mediapipe_vr.dll`）。
-* `install_driver.bat`：註冊驅動並開啟 `activateMultipleDrivers`（Trinus HMD 共存）。
+**手機當頭顯（Trinus VR）＋ 電腦 Anker C300 使用方式：**
+1. **電腦端**：解壓 `MediaPipeVRStudio-win64.zip` ➔ 執行 `install_driver.bat`（註冊驅動並開 `activateMultipleDrivers`）➔ 重開 SteamVR ➔ 雙擊 `MediaPipeVRStudio.exe`。
+2. **手機端（頭顯內）**：安裝 `MediaPipeVR-HeadsetTracker.apk` ➔ 允許相機與「顯示在其他應用程式上層」懸浮視窗權限（防止切去 Trinus VR 時系統暫停鏡頭）➔ 點「自動搜尋電腦」➔ 點「啟動背景追蹤」➔ 直接切回 **Trinus VR** 裝入頭顯。螢幕邊角會有極小圓點（可拖到視野外）維持鏡頭存活。
+3. **分工**：手機後置鏡頭在頭顯內第一人稱追雙手 31 指骨（自動跟隨 Trinus 轉頭）；桌上 Anker C300 負責 7 點全身追蹤（FBT）與頭部 6DoF。
+4. **預設手勢按鍵（防食指誤觸）**：
+   - **中指＋拇指捏合**：主按鍵（Trigger Click，含防誤觸專屬判定與去抖動，亦可在調試台切回食指）
+   - **無名指＋拇指短按**：A 鍵；**捏住拖曳**：虛擬搖桿
+   - **小指＋拇指捏合**：B 鍵
 
 > 用 GitHub Pages（HTTPS）連本機橋接器時，Chrome 可能跳出「允許存取本機網路裝置」提示，請按允許；若被擋，改用 EXE 開出的 127.0.0.1:5173 本機調試台即可。
 

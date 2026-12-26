@@ -22,7 +22,7 @@ import {
 } from './types/vr';
 import { MediaPipeWebVisionEngine } from './vision/mediapipeEngine';
 
-const STORAGE_KEY = 'mediapipe_vr_studio_cfg_v1';
+const STORAGE_KEY = 'mediapipe_vr_studio_cfg_v2';
 
 const DEFAULT_CONFIG: StudioTuningConfig = {
   sourceMode: 'simulator',
@@ -46,8 +46,14 @@ const DEFAULT_CONFIG: StudioTuningConfig = {
   pinchReleaseMm: 34,
   wristPitchOffsetDeg: 0,
 
+  clickPinchFinger: 'middle',
+  pinchButtonsInSkeletalMode: true,
+  clickExclusiveMarginMm: 8,
+  clickHoldMs: 45,
+
   steamvrWsUrl: 'ws://127.0.0.1:8765',
   handTrackingMode: 'pure_skeletal_full',
+  handSource: 'auto',
   fbtTrackerMode: '7_point',
   enableTrinusHead6DoF: true,
 };
@@ -179,7 +185,9 @@ export const App: React.FC = () => {
         visionEngineRef.current.connectPhoneDualCamRelay(config.phoneRelayUrl);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setCameraError(`無法開啟本機攝影機 (${msg}) — 已自動保留模擬器供調參`);
+        // Still connect phone relay so phone-in-headset hand tracking works even without a PC webcam
+        visionEngineRef.current.connectPhoneDualCamRelay(config.phoneRelayUrl);
+        setCameraError(`本機攝影機未開啟 (${msg}) — 若手機頭顯 App 已連線仍可單獨接收手部追蹤`);
       }
     };
 
@@ -214,8 +222,18 @@ export const App: React.FC = () => {
 
       let obsMap: Map<CameraRole, CameraObservation> | null = null;
 
-      if (cfg.sourceMode === 'live_camera' && videoRef.current && !cameraError) {
-        obsMap = visionEngineRef.current.detectLiveFrame(videoRef.current, now);
+      if (cfg.sourceMode === 'live_camera') {
+        if (videoRef.current && !cameraError) {
+          obsMap = visionEngineRef.current.detectLiveFrame(videoRef.current, now);
+        }
+        if (!obsMap || obsMap.size === 0) {
+          const phoneOnly = visionEngineRef.current.getFreshPhoneObservations(now);
+          if (phoneOnly.size > 0) {
+            obsMap = phoneOnly;
+          } else if (cameraError) {
+            obsMap = generateSimulated3CamObservations(now, cfg);
+          }
+        }
       } else {
         obsMap = generateSimulated3CamObservations(now, cfg);
       }
@@ -246,6 +264,7 @@ export const App: React.FC = () => {
         leftHand,
         rightHand,
         trackers: fbt.trackers,
+        handsHeadRelative: fused.handsHeadRelative,
       };
 
       solvedFrameRef.current = solved;
@@ -307,10 +326,12 @@ export const App: React.FC = () => {
     setBridgeStatus('disconnected');
   }, []);
 
-  const lPinchMm = hudFrame?.leftHand.pinch.indexMm ?? 50;
-  const rPinchMm = hudFrame?.rightHand.pinch.indexMm ?? 50;
-  const lPinched = hudFrame?.leftHand.pinch.indexPinched ?? false;
-  const rPinched = hudFrame?.rightHand.pinch.indexPinched ?? false;
+  const clickKey = config.clickPinchFinger === 'index' ? 'indexMm' : 'middleMm';
+  const clickLabel = config.clickPinchFinger === 'index' ? '食指' : '中指';
+  const lPinchMm = hudFrame?.leftHand.pinch[clickKey] ?? 50;
+  const rPinchMm = hudFrame?.rightHand.pinch[clickKey] ?? 50;
+  const lPinched = hudFrame?.leftHand.pinch.clickPressed ?? false;
+  const rPinched = hudFrame?.rightHand.pinch.clickPressed ?? false;
 
   return (
     <div className="studio-shell">
@@ -437,7 +458,7 @@ export const App: React.FC = () => {
               {/* Apple Vision Pro Style Pinch Telemetry HUD */}
               <div className="pinch-hud">
                 <div className="pinch-hud-row">
-                  <span>L 食指捏合</span>
+                  <span>L {clickLabel}按鍵</span>
                   <div className="pinch-bar-track">
                     <div
                       className={`pinch-bar-fill ${lPinched ? 'triggered' : ''}`}
@@ -452,7 +473,7 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="pinch-hud-row">
-                  <span>R 食指捏合</span>
+                  <span>R {clickLabel}按鍵</span>
                   <div className="pinch-bar-track">
                     <div
                       className={`pinch-bar-fill ${rPinched ? 'triggered' : ''}`}

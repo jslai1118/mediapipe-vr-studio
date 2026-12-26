@@ -2,6 +2,7 @@
 #include <openvr_driver.h>
 
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -42,6 +43,64 @@ static vr::HmdVector4_t ToOpenVRPos4(const float p[3]) {
     out.v[2] = p[2];
     out.v[3] = 1.0f;
     return out;
+}
+
+static void MatToQuat(const vr::HmdMatrix34_t& m, float out[4]) {
+    // Rotation part of a 3x4 row-major matrix -> [x, y, z, w]
+    const float t = m.m[0][0] + m.m[1][1] + m.m[2][2];
+    float x, y, z, w;
+    if (t > 0.0f) {
+        const float s = std::sqrt(t + 1.0f) * 2.0f;
+        w = 0.25f * s;
+        x = (m.m[2][1] - m.m[1][2]) / s;
+        y = (m.m[0][2] - m.m[2][0]) / s;
+        z = (m.m[1][0] - m.m[0][1]) / s;
+    } else if (m.m[0][0] > m.m[1][1] && m.m[0][0] > m.m[2][2]) {
+        const float s = std::sqrt(1.0f + m.m[0][0] - m.m[1][1] - m.m[2][2]) * 2.0f;
+        w = (m.m[2][1] - m.m[1][2]) / s;
+        x = 0.25f * s;
+        y = (m.m[0][1] + m.m[1][0]) / s;
+        z = (m.m[0][2] + m.m[2][0]) / s;
+    } else if (m.m[1][1] > m.m[2][2]) {
+        const float s = std::sqrt(1.0f + m.m[1][1] - m.m[0][0] - m.m[2][2]) * 2.0f;
+        w = (m.m[0][2] - m.m[2][0]) / s;
+        x = (m.m[0][1] + m.m[1][0]) / s;
+        y = 0.25f * s;
+        z = (m.m[1][2] + m.m[2][1]) / s;
+    } else {
+        const float s = std::sqrt(1.0f + m.m[2][2] - m.m[0][0] - m.m[1][1]) * 2.0f;
+        w = (m.m[1][0] - m.m[0][1]) / s;
+        x = (m.m[0][2] + m.m[2][0]) / s;
+        y = (m.m[1][2] + m.m[2][1]) / s;
+        z = 0.25f * s;
+    }
+    out[0] = x; out[1] = y; out[2] = z; out[3] = w;
+}
+
+static void QuatMul(const float a[4], const float b[4], float out[4]) {
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x; out[1] = y; out[2] = z; out[3] = w;
+}
+
+/** Compose a head-relative hand base pose with the live HMD pose -> SteamVR world space. */
+static bool ComposeWithHmd(MPVRHandPayload& hand) {
+    vr::TrackedDevicePose_t hmd{};
+    vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0.0f, &hmd, 1);
+    if (!hmd.bPoseIsValid) return false;
+    const vr::HmdMatrix34_t& m = hmd.mDeviceToAbsoluteTracking;
+    const float p[3] = {hand.basePos[0], hand.basePos[1], hand.basePos[2]};
+    for (int r = 0; r < 3; ++r) {
+        hand.basePos[r] = m.m[r][0] * p[0] + m.m[r][1] * p[1] + m.m[r][2] * p[2] + m.m[r][3];
+    }
+    float hq[4];
+    MatToQuat(m, hq);
+    float q[4];
+    QuatMul(hq, hand.baseQuat, q);
+    std::memcpy(hand.baseQuat, q, sizeof(q));
+    return true;
 }
 
 /**
@@ -127,7 +186,7 @@ public:
 
     vr::DriverPose_t GetPose() override { return m_lastPose; }
 
-    void UpdateFromShared(const MPVRHandPayload& data, bool isTracked, bool legacyEmulation) {
+    void UpdateFromShared(const MPVRHandPayload& data, bool isTracked, bool legacyEmulation, bool pinchButtons) {
         if (m_objectId == vr::k_unTrackedDeviceIndexInvalid) return;
 
         vr::DriverPose_t pose{};
@@ -161,9 +220,9 @@ public:
             m_skeletonHandle, vr::VRSkeletalMotionRange_WithController, vrBones, 31
         );
 
-        // Only emit fake button/trigger events when Legacy Controller Emulation is explicitly enabled
-        // so we never double-click in native VRSkeletalTracking_Full applications like VRChat!
-        if (legacyEmulation) {
+        // Buttons come only from the deliberate, gated pinch gestures (thumb+middle = click by default).
+        // No analog index-pinch ramp is sent, so skeletal apps like VRChat don't get accidental double clicks.
+        if (legacyEmulation || pinchButtons) {
             vr::VRDriverInput()->UpdateScalarComponent(m_triggerVal, data.trigger, 0.0);
             vr::VRDriverInput()->UpdateBooleanComponent(m_triggerClick, data.trigger > 0.85f, 0.0);
             vr::VRDriverInput()->UpdateScalarComponent(m_gripVal, data.grip, 0.0);
@@ -371,8 +430,16 @@ private:
                     const bool rightTracked = (localCopy.flags & MPVR_FLAG_RIGHT_TRACKED) != 0;
                     const bool legacyMode = (localCopy.flags & MPVR_FLAG_LEGACY_EMULATION) != 0;
 
-                    m_leftHand->UpdateFromShared(localCopy.leftHand, leftTracked, legacyMode);
-                    m_rightHand->UpdateFromShared(localCopy.rightHand, rightTracked, legacyMode);
+                    const bool headRelative = (localCopy.flags & MPVR_FLAG_HANDS_HEAD_RELATIVE) != 0;
+                    bool lOk = leftTracked, rOk = rightTracked;
+                    if (headRelative) {
+                        if (lOk) lOk = ComposeWithHmd(localCopy.leftHand);
+                        if (rOk) rOk = ComposeWithHmd(localCopy.rightHand);
+                    }
+
+                    const bool pinchButtons = (localCopy.flags & MPVR_FLAG_PINCH_BUTTONS) != 0;
+                    m_leftHand->UpdateFromShared(localCopy.leftHand, lOk, legacyMode, pinchButtons);
+                    m_rightHand->UpdateFromShared(localCopy.rightHand, rOk, legacyMode, pinchButtons);
 
                     for (size_t i = 0; i < 7; ++i) {
                         m_trackers[i]->UpdateFromShared(localCopy.trackers[i], true);

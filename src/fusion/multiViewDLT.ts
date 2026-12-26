@@ -166,6 +166,7 @@ export class MultiCameraFusionEngine {
     rightHand21: Vec3[] | null;
     leftCamCount: number;
     rightCamCount: number;
+    handsHeadRelative: boolean;
   } {
     const cals = buildCameraSet(cfg);
     const bases = new Map<CameraRole, CameraBasis>();
@@ -228,26 +229,38 @@ export class MultiCameraFusionEngine {
       );
     }
 
-    // 2. Reconstruct Left & Right 21-point Hands with Foveated Main-Lens Priority
-    const leftRes = this.fuseSingleHand(
-      'left',
-      observations,
-      bases,
-      body33[15], // MediaPipe Pose left wrist anchor
-      this.leftHandFilters,
-      cfg,
-      timestampMs
-    );
+    // 2. Decide whether hands come from Phone-in-Headset (egocentric HMD space) or Desk 3-Cam DLT
+    const phoneUw = observations.get('phone_ultrawide');
+    const phoneMain = observations.get('phone_main');
+    const phoneIsHeadset =
+      (phoneUw?.mount === 'headset') || (phoneMain?.mount === 'headset');
+    const useHeadsetHands =
+      cfg.handSource === 'hmd_phone' ||
+      (cfg.handSource === 'auto' && phoneIsHeadset);
 
-    const rightRes = this.fuseSingleHand(
-      'right',
-      observations,
-      bases,
-      body33[16], // MediaPipe Pose right wrist anchor
-      this.rightHandFilters,
-      cfg,
-      timestampMs
-    );
+    const leftRes = useHeadsetHands
+      ? this.fuseHeadsetSingleHand('left', observations, this.leftHandFilters, cfg, timestampMs)
+      : this.fuseSingleHand(
+          'left',
+          observations,
+          bases,
+          body33[15], // MediaPipe Pose left wrist anchor
+          this.leftHandFilters,
+          cfg,
+          timestampMs
+        );
+
+    const rightRes = useHeadsetHands
+      ? this.fuseHeadsetSingleHand('right', observations, this.rightHandFilters, cfg, timestampMs)
+      : this.fuseSingleHand(
+          'right',
+          observations,
+          bases,
+          body33[16], // MediaPipe Pose right wrist anchor
+          this.rightHandFilters,
+          cfg,
+          timestampMs
+        );
 
     return {
       body33,
@@ -255,6 +268,7 @@ export class MultiCameraFusionEngine {
       rightHand21: rightRes.joints,
       leftCamCount: leftRes.camCount,
       rightCamCount: rightRes.camCount,
+      handsHeadRelative: useHeadsetHands,
     };
   }
 
@@ -338,6 +352,161 @@ export class MultiCameraFusionEngine {
 
     return { joints, camCount: validRoles.length };
   }
+
+  /**
+   * Egocentric hand reconstruction when the phone IS inside the VR headset facing forward (-Z HMD).
+   * Solves exact 3x3 linear least-squares translation (Wx, Wy, Zc) aligning MediaPipe metric worldLandmarks
+   * to the rear camera(s)' 2D rays in HMD space (+X right, +Y up, -Z forward).
+   */
+  private fuseHeadsetSingleHand(
+    side: 'left' | 'right',
+    observations: Map<CameraRole, CameraObservation>,
+    filters: Vec3OneEuroFilter[],
+    cfg: StudioTuningConfig,
+    timestampMs: number
+  ): { joints: Vec3[] | null; camCount: number } {
+    const roles: CameraRole[] = [];
+    for (const r of ['phone_ultrawide', 'phone_main'] as CameraRole[]) {
+      const obs = observations.get(r);
+      const h2d = obs ? (side === 'left' ? obs.leftHand2D : obs.rightHand2D) : null;
+      if (h2d && h2d.length === 21) roles.push(r);
+    }
+    if (roles.length === 0) return { joints: null, camCount: 0 };
+
+    // Blend metric 3D relative joint offsets (weighted higher on high-PPD phone_main)
+    const rel: Vec3[] = Array.from({ length: 21 }, () => [0, 0, 0]);
+    let w3dSum = 0;
+    for (const role of roles) {
+      const obs = observations.get(role)!;
+      const w3d = side === 'left' ? obs.leftHandWorld3D : obs.rightHandWorld3D;
+      if (!w3d || w3d.length < 21) continue;
+      const w = role === 'phone_main' ? cfg.phoneMainFocalWeight : 1.0;
+      const w0 = w3d[0];
+      for (let i = 0; i < 21; i++) {
+        rel[i][0] += (w3d[i][0] - w0[0]) * w;
+        rel[i][1] += (w3d[i][1] - w0[1]) * w;
+        rel[i][2] += (w3d[i][2] - w0[2]) * w;
+      }
+      w3dSum += w;
+    }
+    const hasWorld3D = w3dSum > 0;
+    if (hasWorld3D) {
+      for (let i = 0; i < 21; i++) {
+        rel[i][0] /= w3dSum;
+        rel[i][1] /= w3dSum;
+        rel[i][2] /= w3dSum;
+      }
+    }
+
+    // Build 3x3 normal equations A^T A [Wx, Wy, Zc]^T = A^T b
+    const ata = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const atb = [0, 0, 0];
+    const addEq = (a0: number, a1: number, a2: number, rhs: number, w: number) => {
+      const wa0 = w * a0, wa1 = w * a1, wa2 = w * a2;
+      ata[0] += wa0 * a0; ata[1] += wa0 * a1; ata[2] += wa0 * a2;
+      ata[3] += wa1 * a0; ata[4] += wa1 * a1; ata[5] += wa1 * a2;
+      ata[6] += wa2 * a0; ata[7] += wa2 * a1; ata[8] += wa2 * a2;
+      atb[0] += wa0 * rhs; atb[1] += wa1 * rhs; atb[2] += wa2 * rhs;
+    };
+
+    const focalFor = (obs: CameraObservation, role: CameraRole) => {
+      const fovDeg = obs.fovDiagDeg ?? (role === 'phone_main' ? 78 : 118);
+      const aspect = 16 / 9;
+      const tanHalfDiag = Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
+      const tanHalfH = tanHalfDiag / Math.sqrt(1 + aspect * aspect);
+      const tanHalfW = tanHalfH * aspect;
+      return { fx: 0.5 / tanHalfW, fy: 0.5 / tanHalfH };
+    };
+
+    let solvedWrist: Vec3 | null = null;
+    if (hasWorld3D) {
+      for (const role of roles) {
+        const obs = observations.get(role)!;
+        const h2d = (side === 'left' ? obs.leftHand2D : obs.rightHand2D)!;
+        const { fx, fy } = focalFor(obs, role);
+        const camOffX = role === 'phone_main' ? 0.018 : 0.0;
+        const camW = role === 'phone_main' ? cfg.phoneMainFocalWeight : 1.0;
+
+        for (let i = 0; i < 21; i++) {
+          const lm = h2d[i];
+          const nx = (lm.u - 0.5) / fx;
+          const ny = (0.5 - lm.v) / fy;
+          const dx = rel[i][0];
+          const dy = rel[i][1];
+          const dzCam = -rel[i][2]; // HMD -Z is camera +Z forward
+          const isPalm = i === 0 || i === 5 || i === 9 || i === 13 || i === 17;
+          const w = camW * (isPalm ? 2.0 : 0.8);
+          addEq(1, 0, -nx, nx * dzCam - dx + camOffX, w);
+          addEq(0, 1, -ny, ny * dzCam - dy, w);
+        }
+      }
+      const sol = solveLinear3x3(ata, atb);
+      if (sol && Number.isFinite(sol[2])) {
+        const zc = Math.max(0.14, Math.min(1.05, sol[2]));
+        solvedWrist = [sol[0], sol[1], -0.04 - zc];
+      }
+    }
+
+    // Fallback when worldLandmarks absent or ill-conditioned: palm-width monocular estimate
+    const firstRole = roles[0];
+    const firstObs = observations.get(firstRole)!;
+    const first2D = (side === 'left' ? firstObs.leftHand2D : firstObs.rightHand2D)!;
+    const { fx, fy } = focalFor(firstObs, firstRole);
+    if (!solvedWrist) {
+      const palmSpan = Math.max(0.03, Math.hypot(first2D[5].u - first2D[17].u, first2D[5].v - first2D[17].v));
+      const zc = Math.max(0.16, Math.min(0.95, (0.084 * fx) / palmSpan));
+      const nx0 = (first2D[0].u - 0.5) / fx;
+      const ny0 = (0.5 - first2D[0].v) / fy;
+      solvedWrist = [nx0 * zc, ny0 * zc, -0.04 - zc];
+    }
+
+    const joints: Vec3[] = new Array(21);
+    const wristZc = -solvedWrist[2] - 0.04;
+    for (let i = 0; i < 21; i++) {
+      let pt: Vec3;
+      if (hasWorld3D) {
+        pt = [
+          solvedWrist[0] + rel[i][0],
+          solvedWrist[1] + rel[i][1],
+          solvedWrist[2] + rel[i][2],
+        ];
+      } else {
+        const nx = (first2D[i].u - 0.5) / fx;
+        const ny = (0.5 - first2D[i].v) / fy;
+        const zc = Math.max(0.12, wristZc + first2D[i].zRel * 0.14);
+        pt = [nx * zc, ny * zc, -0.04 - zc];
+      }
+      const fingerBeta = i === 4 || i === 8 || i === 12 ? cfg.filterBeta * 1.3 : cfg.filterBeta;
+      joints[i] = filters[i].filter(pt, timestampMs, cfg.filterMinCutoff, fingerBeta, cfg.predictionMs);
+    }
+
+    return { joints, camCount: roles.length };
+  }
+}
+
+function solveLinear3x3(m: number[], b: number[]): Vec3 | null {
+  const a00 = m[0], a01 = m[1], a02 = m[2];
+  const a10 = m[3], a11 = m[4], a12 = m[5];
+  const a20 = m[6], a21 = m[7], a22 = m[8];
+  const det =
+    a00 * (a11 * a22 - a12 * a21) -
+    a01 * (a10 * a22 - a12 * a20) +
+    a02 * (a10 * a21 - a11 * a20);
+  if (Math.abs(det) < 1e-8) return null;
+  const inv = 1 / det;
+  const x =
+    (b[0] * (a11 * a22 - a12 * a21) -
+      a01 * (b[1] * a22 - a12 * b[2]) +
+      a02 * (b[1] * a21 - a11 * b[2])) * inv;
+  const y =
+    (a00 * (b[1] * a22 - a12 * b[2]) -
+      b[0] * (a10 * a22 - a12 * a20) +
+      a02 * (a10 * b[2] - b[1] * a20)) * inv;
+  const z =
+    (a00 * (a11 * b[2] - b[1] * a21) -
+      a01 * (a10 * b[2] - b[1] * a20) +
+      b[0] * (a10 * a21 - a11 * a20)) * inv;
+  return [x, y, z];
 }
 
 /**
@@ -427,8 +596,8 @@ export function generateSimulated3CamObservations(
   body[32] = vAdd(body[28], [0.015, -0.05, -0.14]);
 
   // Synthesize articulated 21-point Left & Right Hands with alternating AVP pinch & finger-wave gestures
-  const leftHand = synthesizeProceduralHand('left', leftWrist, t);
-  const rightHand = synthesizeProceduralHand('right', rightWrist, t + 1.3);
+  const leftHand = synthesizeProceduralHand('left', leftWrist, t, cfg.clickPinchFinger !== 'index');
+  const rightHand = synthesizeProceduralHand('right', rightWrist, t + 1.3, cfg.clickPinchFinger !== 'index');
 
   const cals = buildCameraSet(cfg);
   const result = new Map<CameraRole, CameraObservation>();
@@ -482,7 +651,12 @@ export function generateSimulated3CamObservations(
   return result;
 }
 
-function synthesizeProceduralHand(side: 'left' | 'right', wrist: Vec3, t: number): Vec3[] {
+function synthesizeProceduralHand(
+  side: 'left' | 'right',
+  wrist: Vec3,
+  t: number,
+  pinchMiddle = true
+): Vec3[] {
   const sign = side === 'right' ? 1 : -1;
   const yaw = Math.sin(t * 0.9) * 0.25 * sign;
   const cosY = Math.cos(yaw);
@@ -502,8 +676,8 @@ function synthesizeProceduralHand(side: 'left' | 'right', wrist: Vec3, t: number
   const pinchCurl = Math.pow(pinchPhase, 3); // Smooth periodic thumb-index pinch!
 
   const fingerSpecs = [
-    { xOff: -0.024 * sign, len: [0.036, 0.024, 0.017], mcpY: 0.072, phase: 0.0, isIndex: true },
-    { xOff: -0.007 * sign, len: [0.041, 0.027, 0.018], mcpY: 0.078, phase: 0.6, isIndex: false },
+    { xOff: -0.024 * sign, len: [0.036, 0.024, 0.017], mcpY: 0.072, phase: 0.0, isIndex: !pinchMiddle },
+    { xOff: -0.007 * sign, len: [0.041, 0.027, 0.018], mcpY: 0.078, phase: 0.6, isIndex: pinchMiddle },
     { xOff: 0.010 * sign, len: [0.038, 0.025, 0.017], mcpY: 0.074, phase: 1.2, isIndex: false },
     { xOff: 0.026 * sign, len: [0.031, 0.020, 0.015], mcpY: 0.066, phase: 1.8, isIndex: false },
   ];
@@ -539,23 +713,24 @@ function synthesizeProceduralHand(side: 'left' | 'right', wrist: Vec3, t: number
     }
   });
 
-  // When pinchCurl > 0.92, bring thumb tip (4) and index tip (8) smoothly within ~14mm pinch contact
+  // When pinchCurl > 0.92, bring thumb tip (4) and the click finger tip (12 middle / 8 index) within ~14mm
+  const tip = pinchMiddle ? 12 : 8;
   if (pinchCurl > 0.65) {
     const blend = (pinchCurl - 0.65) / 0.35;
     const mid: Vec3 = [
-      (pts[4][0] + pts[8][0]) * 0.5,
-      (pts[4][1] + pts[8][1]) * 0.5,
-      (pts[4][2] + pts[8][2]) * 0.5,
+      (pts[4][0] + pts[tip][0]) * 0.5,
+      (pts[4][1] + pts[tip][1]) * 0.5,
+      (pts[4][2] + pts[tip][2]) * 0.5,
     ];
     pts[4] = [
       pts[4][0] + (mid[0] - 0.004 * sign - pts[4][0]) * blend,
       pts[4][1] + (mid[1] - 0.003 - pts[4][1]) * blend,
       pts[4][2] + (mid[2] - pts[4][2]) * blend,
     ];
-    pts[8] = [
-      pts[8][0] + (mid[0] + 0.004 * sign - pts[8][0]) * blend,
-      pts[8][1] + (mid[1] + 0.003 - pts[8][1]) * blend,
-      pts[8][2] + (mid[2] - pts[8][2]) * blend,
+    pts[tip] = [
+      pts[tip][0] + (mid[0] + 0.004 * sign - pts[tip][0]) * blend,
+      pts[tip][1] + (mid[1] + 0.003 - pts[tip][1]) * blend,
+      pts[tip][2] + (mid[2] - pts[tip][2]) * blend,
     ];
   }
 
