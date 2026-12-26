@@ -437,6 +437,14 @@ class MediaPipeVRDesktopApp:
             variable=self.legacy_var, bg=CARD, fg=FG, selectcolor=CARD2,
             activebackground=CARD, activeforeground=FG, font=("Microsoft JhengHei UI", 8),
             command=self._apply_ui_cfg,
+        ).pack(anchor=tk.W)
+
+        self.show_ctrl_var = tk.BooleanVar(value=self.cfg.show_controller_model)
+        tk.Checkbutton(
+            tab, text="顯示手把 3D 模型（除錯用；不勾＝純裸手隱藏手把）",
+            variable=self.show_ctrl_var, bg=CARD, fg=MUTED, selectcolor=CARD2,
+            activebackground=CARD, activeforeground=FG, font=("Microsoft JhengHei UI", 8),
+            command=self._apply_ui_cfg,
         ).pack(anchor=tk.W, pady=(0, 6))
 
         self.sliders = {}
@@ -487,6 +495,7 @@ class MediaPipeVRDesktopApp:
             self.cfg.click_pinch_finger = self.click_finger_var.get()
             self.cfg.pinch_buttons_in_skeletal = self.pinch_btns_var.get()
             self.cfg.legacy_controller_emulation = self.legacy_var.get()
+            self.cfg.show_controller_model = self.show_ctrl_var.get()
             for attr, var in self.sliders.items():
                 setattr(self.cfg, attr, float(var.get()))
             self.cfg.pinch_release_mm = self.cfg.pinch_activate_mm + 10.0
@@ -581,6 +590,7 @@ class MediaPipeVRDesktopApp:
         self.click_finger_var.set(fresh.click_pinch_finger)
         self.pinch_btns_var.set(fresh.pinch_buttons_in_skeletal)
         self.legacy_var.set(fresh.legacy_controller_emulation)
+        self.show_ctrl_var.set(fresh.show_controller_model)
         for attr, var in self.sliders.items():
             var.set(float(getattr(fresh, attr)))
         self.fusion.reset()

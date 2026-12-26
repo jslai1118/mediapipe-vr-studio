@@ -173,12 +173,10 @@ public:
             props, vr::Prop_ModelNumber_String, m_isRight ? "Knuckles Right" : "Knuckles Left"
         );
         vr::VRProperties()->SetStringProperty(props, vr::Prop_ManufacturerName_String, "Valve");
-        vr::VRProperties()->SetStringProperty(
-            props,
-            vr::Prop_RenderModelName_String,
-            m_isRight ? "{indexcontroller}valve_controller_knu_1_0_right"
-                      : "{indexcontroller}valve_controller_knu_1_0_left"
-        );
+        // Bare-hand mode by default: empty render model hides the plastic controller 3D mesh
+        // while keeping full 31-bone skeletal hands + Dashboard laser pointer (/pose/tip).
+        vr::VRProperties()->SetStringProperty(props, vr::Prop_RenderModelName_String, "");
+        m_showingControllerModel = false;
         vr::VRProperties()->SetInt32Property(
             props,
             vr::Prop_ControllerRoleHint_Int32,
@@ -286,8 +284,21 @@ public:
 
     vr::DriverPose_t GetPose() override { return m_lastPose; }
 
-    void UpdateFromShared(const MPVRHandPayload& data, bool isTracked, bool legacyEmulation, bool pinchButtons) {
+    void UpdateFromShared(
+        const MPVRHandPayload& data, bool isTracked, bool legacyEmulation, bool pinchButtons, bool showControllerModel
+    ) {
         if (m_objectId == vr::k_unTrackedDeviceIndexInvalid) return;
+
+        if (showControllerModel != m_showingControllerModel) {
+            m_showingControllerModel = showControllerModel;
+            vr::PropertyContainerHandle_t props =
+                vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
+            const char* model = showControllerModel
+                ? (m_isRight ? "{indexcontroller}valve_controller_knu_1_0_right"
+                             : "{indexcontroller}valve_controller_knu_1_0_left")
+                : "";
+            vr::VRProperties()->SetStringProperty(props, vr::Prop_RenderModelName_String, model);
+        }
 
         vr::DriverPose_t pose = MakeDefaultPose(true);
         pose.poseIsValid = isTracked;
@@ -360,6 +371,7 @@ public:
 
 private:
     bool m_isRight;
+    bool m_showingControllerModel = false;
     std::string m_serial;
     uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
     vr::DriverPose_t m_lastPose{};
@@ -463,7 +475,7 @@ class MediaPipeVRDriverProvider final : public vr::IServerTrackedDeviceProvider 
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
-        DriverLog("Initializing MediaPipeVR SteamVR Driver v1.2.2 (Index Knuckles 31-bone + 7 FBT)");
+        DriverLog("Initializing MediaPipeVR SteamVR Driver v1.2.3 (Index Knuckles 31-bone + 7 FBT)");
 
         m_leftHand = std::make_unique<SkeletalHandDevice>(false);
         m_rightHand = std::make_unique<SkeletalHandDevice>(true);
@@ -616,14 +628,15 @@ private:
                         const bool legacyMode = (localCopy.flags & MPVR_FLAG_LEGACY_EMULATION) != 0;
                         const bool headRelative = (localCopy.flags & MPVR_FLAG_HANDS_HEAD_RELATIVE) != 0;
                         const bool pinchButtons = (localCopy.flags & MPVR_FLAG_PINCH_BUTTONS) != 0;
+                        const bool showCtrlModel = (localCopy.flags & MPVR_FLAG_SHOW_CONTROLLER_MODEL) != 0;
 
                         if (headRelative) {
                             if (leftTracked) ComposeWithHmdOrFallback(localCopy.leftHand, hmdValid, hmdMat, hmdQuat);
                             if (rightTracked) ComposeWithHmdOrFallback(localCopy.rightHand, hmdValid, hmdMat, hmdQuat);
                         }
 
-                        m_leftHand->UpdateFromShared(localCopy.leftHand, leftTracked, legacyMode, pinchButtons);
-                        m_rightHand->UpdateFromShared(localCopy.rightHand, rightTracked, legacyMode, pinchButtons);
+                        m_leftHand->UpdateFromShared(localCopy.leftHand, leftTracked, legacyMode, pinchButtons, showCtrlModel);
+                        m_rightHand->UpdateFromShared(localCopy.rightHand, rightTracked, legacyMode, pinchButtons, showCtrlModel);
                         leftActive = leftTracked;
                         rightActive = rightTracked;
 

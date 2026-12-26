@@ -21,6 +21,7 @@ FLAG_LEGACY_EMULATION = 1 << 2
 FLAG_TRINUS_HEAD_6DOF = 1 << 3
 FLAG_HANDS_HEAD_RELATIVE = 1 << 4
 FLAG_PINCH_BUTTONS = 1 << 5
+FLAG_SHOW_CONTROLLER_MODEL = 1 << 6
 
 STEAMVR_BONE_PARENTS = [
     -1,  # 0: Root
@@ -312,6 +313,7 @@ class StudioConfig:
     click_pinch_finger: str = "middle"  # 'middle' (default) | 'index'
     pinch_buttons_in_skeletal: bool = True
     legacy_controller_emulation: bool = False
+    show_controller_model: bool = False  # False = bare hands only (hide Index controller 3D mesh)
     pinch_activate_mm: float = 24.0
     pinch_release_mm: float = 34.0
     click_exclusive_margin_mm: float = 8.0
@@ -953,6 +955,8 @@ def pack_shared_vr_packet(
         flags |= FLAG_HANDS_HEAD_RELATIVE
     if cfg.pinch_buttons_in_skeletal:
         flags |= FLAG_PINCH_BUTTONS
+    if cfg.show_controller_model:
+        flags |= FLAG_SHOW_CONTROLLER_MODEL
 
     floats: List[float] = [head_6dof[0], head_6dof[1], head_6dof[2]]
 

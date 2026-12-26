@@ -11,18 +11,20 @@
 static constexpr uint32_t MPVR_PACKET_MAGIC = 0x56524D50u;   // "MPVR"
 static constexpr uint32_t MPVR_PACKET_VERSION = 1u;
 static constexpr uint32_t MPVR_STATUS_MAGIC = 0x53545256u;   // "VRTS"
-static constexpr uint32_t MPVR_DRIVER_VERSION_INT = 10202u;  // v1.2.2
+static constexpr uint32_t MPVR_DRIVER_VERSION_INT = 10203u;  // v1.2.3
 
 enum MPVRFlags : uint32_t {
-    MPVR_FLAG_LEFT_TRACKED        = (1u << 0),
-    MPVR_FLAG_RIGHT_TRACKED       = (1u << 1),
-    MPVR_FLAG_LEGACY_EMULATION    = (1u << 2),
-    MPVR_FLAG_TRINUS_HEAD_6DOF    = (1u << 3),
+    MPVR_FLAG_LEFT_TRACKED          = (1u << 0),
+    MPVR_FLAG_RIGHT_TRACKED         = (1u << 1),
+    MPVR_FLAG_LEGACY_EMULATION      = (1u << 2),
+    MPVR_FLAG_TRINUS_HEAD_6DOF      = (1u << 3),
     // Hand base poses are relative to the HMD (phone-in-headset egocentric camera);
     // the driver composes them with the live SteamVR HMD pose (Trinus IMU rotation).
-    MPVR_FLAG_HANDS_HEAD_RELATIVE = (1u << 4),
+    MPVR_FLAG_HANDS_HEAD_RELATIVE   = (1u << 4),
     // Pure skeletal mode still emits the gated pinch buttons (thumb+middle click, ring tap A, pinky B, ring-drag stick)
-    MPVR_FLAG_PINCH_BUTTONS       = (1u << 5),
+    MPVR_FLAG_PINCH_BUTTONS         = (1u << 5),
+    // Default 0 = bare hands only (no controller 3D mesh rendered); set 1 only if user wants controller mesh for debugging
+    MPVR_FLAG_SHOW_CONTROLLER_MODEL = (1u << 6),
 };
 
 struct PACKED_ATTR MPVRBoneTransform {
