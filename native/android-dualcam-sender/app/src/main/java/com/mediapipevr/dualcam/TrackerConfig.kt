@@ -54,6 +54,7 @@ data class TrackerConfig(
     val overlayMode: OverlayMode = OverlayMode.DOT_KEEPALIVE,
     val rotationDeg: Int = -1, // -1 = Auto from display + sensor
     val jpegQuality: Int = 65,
+    val flipHorizontal: Boolean = false,
     val swapHandedness: Boolean = false,
     val useGpu: Boolean = true,
 ) {
@@ -68,6 +69,7 @@ data class TrackerConfig(
             .putString("overlayMode", overlayMode.name)
             .putInt("rotationDeg", rotationDeg)
             .putInt("jpegQuality", jpegQuality)
+            .putBoolean("flipHorizontal", flipHorizontal)
             .putBoolean("swapHandedness", swapHandedness)
             .putBoolean("useGpu", useGpu)
             .apply()
@@ -88,6 +90,7 @@ data class TrackerConfig(
                 overlayMode = OverlayMode.fromName(p.getString("overlayMode", null)),
                 rotationDeg = p.getInt("rotationDeg", -1),
                 jpegQuality = p.getInt("jpegQuality", 65),
+                flipHorizontal = p.getBoolean("flipHorizontal", false),
                 swapHandedness = p.getBoolean("swapHandedness", false),
                 useGpu = p.getBoolean("useGpu", true),
             )

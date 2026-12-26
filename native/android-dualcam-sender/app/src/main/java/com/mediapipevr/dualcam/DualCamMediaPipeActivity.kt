@@ -240,7 +240,13 @@ class DualCamMediaPipeActivity : ComponentActivity() {
         ) { idx -> saveConfig { copy(rotationDeg = rotChoices[idx].first) } }, lpBottom(8))
 
         optCard.addView(CheckBox(this).apply {
-            text = "反轉左右手（若偵測左右相反請勾選）"
+            text = "鏡頭左右反轉（水平鏡像，解決左右方向相反）"
+            isChecked = config.flipHorizontal
+            setTextColor(Color.parseColor("#F59E0B"))
+            setOnCheckedChangeListener { _, checked -> saveConfig { copy(flipHorizontal = checked) } }
+        })
+        optCard.addView(CheckBox(this).apply {
+            text = "反轉左右手（僅互換左手／右手標籤）"
             isChecked = config.swapHandedness
             setTextColor(Color.parseColor("#E2E8F0"))
             setOnCheckedChangeListener { _, checked -> saveConfig { copy(swapHandedness = checked) } }

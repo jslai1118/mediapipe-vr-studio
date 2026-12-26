@@ -168,6 +168,8 @@ class PCVisionHub:
         self.latest_c300_obs: Optional[CameraObservation] = None
         self.latest_c300_rgb: Optional[np.ndarray] = None
         self.c300_status: str = "未開啟"
+        self.flip_c300_h: bool = False
+        self.swap_hands: bool = False
 
         self._load_models()
 
@@ -244,8 +246,18 @@ class PCVisionHub:
             if not ok or bgr is None:
                 time.sleep(0.01)
                 continue
+            if self.flip_c300_h:
+                bgr = cv2.flip(bgr, 1)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            obs = det.detect_rgb(rgb, role="c300_wide", mount="desk", fov_diag_deg=115.0, fps=fps, run_pose=True)
+            obs = det.detect_rgb(
+                rgb,
+                role="c300_wide",
+                mount="desk",
+                fov_diag_deg=115.0,
+                fps=fps,
+                run_pose=True,
+                swap_handedness=self.swap_hands,
+            )
             frames += 1
             now = time.monotonic()
             if now - t0 >= 1.0:

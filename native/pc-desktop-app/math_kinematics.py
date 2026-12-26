@@ -289,6 +289,9 @@ class StudioConfig:
     trinus_freepie_slot: str = "both"  # 'slot0' (CBVR) | 'slot1' (PSVR/newer) | 'both'
     trinus_pos_scale: float = 1.0  # 1.0 = meters, 100.0 = cm
     trinus_invert_z: bool = False
+    flip_phone_h: bool = False  # Horizontal mirror flip for phone headset/desk camera
+    flip_c300_h: bool = False  # Horizontal mirror flip for PC Anker C300 webcam
+    swap_hands: bool = False  # Swap Left/Right hand labels independently if needed
 
     # Smoothing
     filter_min_cutoff: float = 1.35

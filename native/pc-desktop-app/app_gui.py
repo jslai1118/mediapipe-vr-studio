@@ -106,6 +106,10 @@ class MediaPipeVRDesktopApp:
         self.right_solver = SteamVRHand31Solver("right")
         self.fbt_solver = FullBodyTrackerSolver()
 
+        self.phone_rx.flip_phone_h = self.cfg.flip_phone_h
+        self.phone_rx.swap_hands = self.cfg.swap_hands
+        self.vision_hub.flip_c300_h = self.cfg.flip_c300_h
+        self.vision_hub.swap_hands = self.cfg.swap_hands
         self.phone_rx.start()
         if self.cfg.enable_pc_camera:
             self.vision_hub.start_pc_camera(self.cfg.pc_camera_index)
@@ -329,6 +333,27 @@ class MediaPipeVRDesktopApp:
         self.lbl_c300_status = tk.Label(c_row, text="未開啟", bg=CARD, fg=MUTED, font=("Microsoft JhengHei UI", 8))
         self.lbl_c300_status.pack(side=tk.RIGHT)
 
+        flip_row = tk.Frame(tab, bg=CARD)
+        flip_row.pack(fill=tk.X, pady=(4, 0))
+        self.flip_phone_h_var = tk.BooleanVar(value=self.cfg.flip_phone_h)
+        tk.Checkbutton(
+            flip_row, text="手機鏡頭左右反轉", variable=self.flip_phone_h_var,
+            bg=CARD, fg=AMBER, selectcolor=CARD2, activebackground=CARD, activeforeground=AMBER,
+            font=("Microsoft JhengHei UI", 8, "bold"), command=self._apply_ui_cfg,
+        ).pack(side=tk.LEFT)
+        self.flip_c300_h_var = tk.BooleanVar(value=self.cfg.flip_c300_h)
+        tk.Checkbutton(
+            flip_row, text="C300 左右反轉", variable=self.flip_c300_h_var,
+            bg=CARD, fg=AMBER, selectcolor=CARD2, activebackground=CARD, activeforeground=AMBER,
+            font=("Microsoft JhengHei UI", 8, "bold"), command=self._apply_ui_cfg,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        self.swap_hands_var = tk.BooleanVar(value=self.cfg.swap_hands)
+        tk.Checkbutton(
+            flip_row, text="左右手互換", variable=self.swap_hands_var,
+            bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD, activeforeground=FG,
+            font=("Microsoft JhengHei UI", 8), command=self._apply_ui_cfg,
+        ).pack(side=tk.RIGHT)
+
         tk.Label(tab, text="4. 全身追蹤（FBT）與 Trinus 6DoF", bg=CARD, fg=SKY, font=("Microsoft JhengHei UI", 10, "bold")).pack(anchor=tk.W, pady=(10, 2))
         f_row = tk.Frame(tab, bg=CARD)
         f_row.pack(fill=tk.X)
@@ -452,6 +477,13 @@ class MediaPipeVRDesktopApp:
             self.cfg.trinus_freepie_slot = self.freepie_slot_var.get()
             self.cfg.trinus_pos_scale = float(self.freepie_scale_var.get())
             self.cfg.trinus_invert_z = self.freepie_invz_var.get()
+            self.cfg.flip_phone_h = self.flip_phone_h_var.get()
+            self.cfg.flip_c300_h = self.flip_c300_h_var.get()
+            self.cfg.swap_hands = self.swap_hands_var.get()
+            self.phone_rx.flip_phone_h = self.cfg.flip_phone_h
+            self.phone_rx.swap_hands = self.cfg.swap_hands
+            self.vision_hub.flip_c300_h = self.cfg.flip_c300_h
+            self.vision_hub.swap_hands = self.cfg.swap_hands
             self.cfg.click_pinch_finger = self.click_finger_var.get()
             self.cfg.pinch_buttons_in_skeletal = self.pinch_btns_var.get()
             self.cfg.legacy_controller_emulation = self.legacy_var.get()
@@ -539,6 +571,13 @@ class MediaPipeVRDesktopApp:
         self.freepie_slot_var.set(fresh.trinus_freepie_slot)
         self.freepie_scale_var.set(fresh.trinus_pos_scale)
         self.freepie_invz_var.set(fresh.trinus_invert_z)
+        self.flip_phone_h_var.set(fresh.flip_phone_h)
+        self.flip_c300_h_var.set(fresh.flip_c300_h)
+        self.swap_hands_var.set(fresh.swap_hands)
+        self.phone_rx.flip_phone_h = fresh.flip_phone_h
+        self.phone_rx.swap_hands = fresh.swap_hands
+        self.vision_hub.flip_c300_h = fresh.flip_c300_h
+        self.vision_hub.swap_hands = fresh.swap_hands
         self.click_finger_var.set(fresh.click_pinch_finger)
         self.pinch_btns_var.set(fresh.pinch_buttons_in_skeletal)
         self.legacy_var.set(fresh.legacy_controller_emulation)

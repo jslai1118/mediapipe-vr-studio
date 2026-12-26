@@ -54,6 +54,8 @@ class PhoneDualModeReceiver:
         self.phone_fps: int = 0
         self.phone_kbps: float = 0.0
         self._last_rx_t: float = 0.0
+        self.flip_phone_h: bool = False
+        self.swap_hands: bool = False
 
         self._udp_sock: Optional[socket.socket] = None
         self._tcp_sock: Optional[socket.socket] = None
@@ -175,18 +177,40 @@ class PhoneDualModeReceiver:
                     res.append((x, -y, -z) if mount == "headset" else (-x, -y, z))
                 return res
 
+            p2d = parse_2d(payload.get("pose2D"))
+            pw3d = parse_w3d(payload.get("poseWorld3D"))
+            l2d = parse_2d(payload.get("leftHand2D"))
+            lw3d = parse_w3d(payload.get("leftHandWorld3D"))
+            r2d = parse_2d(payload.get("rightHand2D"))
+            rw3d = parse_w3d(payload.get("rightHandWorld3D"))
+
+            if self.flip_phone_h:
+                def mirror_2d(arr: Optional[List[Landmark2D]]) -> Optional[List[Landmark2D]]:
+                    return [Landmark2D(1.0 - lm.u, lm.v, lm.z_rel, lm.visibility) for lm in arr] if arr else None
+                def mirror_3d(arr: Optional[List[Vec3]]) -> Optional[List[Vec3]]:
+                    return [(-v[0], v[1], v[2]) for v in arr] if arr else None
+                p2d = mirror_2d(p2d)
+                pw3d = mirror_3d(pw3d)
+                # Mirroring horizontally reflects image chirality (left <-> right)
+                l2d, r2d = mirror_2d(r2d), mirror_2d(l2d)
+                lw3d, rw3d = mirror_3d(rw3d), mirror_3d(lw3d)
+
+            if self.swap_hands:
+                l2d, r2d = r2d, l2d
+                lw3d, rw3d = rw3d, lw3d
+
             obs = CameraObservation(
                 role=role,
                 timestamp_ms=time.monotonic() * 1000.0,
                 fps=int(payload.get("fps", 30)),
                 mount=mount,
                 fov_diag_deg=fov,
-                pose_2d=parse_2d(payload.get("pose2D")),
-                pose_world_3d=parse_w3d(payload.get("poseWorld3D")),
-                left_hand_2d=parse_2d(payload.get("leftHand2D")),
-                left_hand_world_3d=parse_w3d(payload.get("leftHandWorld3D")),
-                right_hand_2d=parse_2d(payload.get("rightHand2D")),
-                right_hand_world_3d=parse_w3d(payload.get("rightHandWorld3D")),
+                pose_2d=p2d,
+                pose_world_3d=pw3d,
+                left_hand_2d=l2d,
+                left_hand_world_3d=lw3d,
+                right_hand_2d=r2d,
+                right_hand_world_3d=rw3d,
             )
 
             now = time.monotonic()
@@ -254,7 +278,8 @@ class PhoneDualModeReceiver:
 
                 role = "phone_main" if role_id == 1 else "phone_ultrawide"
                 mount = "desk" if mount_id == 1 else "headset"
-                swap_handed = bool(flags & 1)
+                swap_handed = bool(flags & 1) ^ self.swap_hands
+                flip_h = bool(flags & 2) ^ self.flip_phone_h
 
                 arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
                 bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -267,6 +292,9 @@ class PhoneDualModeReceiver:
                     bgr = cv2.rotate(bgr, cv2.ROTATE_180)
                 elif rot_code == 3:
                     bgr = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+                if flip_h:
+                    bgr = cv2.flip(bgr, 1)
 
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 det = self.vision_hub.get_detector(role, with_pose=(mount == "desk"))

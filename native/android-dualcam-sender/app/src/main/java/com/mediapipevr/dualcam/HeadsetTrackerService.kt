@@ -617,7 +617,7 @@ class HeadsetTrackerService : Service() {
                 val rotCode = ((rotDeg / 90) and 3).toByte()
                 val roleByte: Byte = if (isMain) 1 else 0
                 val mountByte: Byte = if (config.mountMode == MountMode.DESK) 1 else 0
-                val flagsByte: Byte = if (config.swapHandedness) 1 else 0
+                val flagsByte: Byte = ((if (config.swapHandedness) 1 else 0) or (if (config.flipHorizontal) 2 else 0)).toByte()
                 val fov = (if (isMain) mainFovDiagDeg else uwFovDiagDeg).toFloat()
                 img.close()
 
@@ -840,7 +840,7 @@ class HeadsetTrackerService : Service() {
         val arr = JSONArray()
         for (lm in result.landmarks()[0]) {
             arr.put(JSONArray().apply {
-                put(r4(lm.x()))
+                put(r4(if (config.flipHorizontal) 1.0f - lm.x() else lm.x()))
                 put(r4(lm.y()))
                 put(r4(lm.z()))
                 put(r4(lm.visibility().orElse(0.9f)))
@@ -865,12 +865,15 @@ class HeadsetTrackerService : Service() {
         for (i in 0 until handCount) {
             val rawCat = result.handednesses().getOrNull(i)?.firstOrNull()?.categoryName() ?: "Right"
             var isLeft = rawCat.equals("Right", ignoreCase = true)
+            val flipH = config.flipHorizontal
+            if (flipH) isLeft = !isLeft
             if (config.swapHandedness) isLeft = !isLeft
 
             val arr2d = JSONArray()
             for (lm in result.landmarks()[i]) {
+                val u = if (flipH) 1.0f - lm.x() else lm.x()
                 arr2d.put(JSONArray().apply {
-                    put(r4(lm.x()))
+                    put(r4(u))
                     put(r4(lm.y()))
                     put(r4(lm.z()))
                 })
@@ -880,8 +883,9 @@ class HeadsetTrackerService : Service() {
             if (i < worldList.size && worldList[i].size == 21) {
                 val arr3d = JSONArray()
                 for (wlm in worldList[i]) {
+                    val wx = if (flipH) -wlm.x() else wlm.x()
                     arr3d.put(JSONArray().apply {
-                        put(r4(wlm.x()))
+                        put(r4(wx))
                         put(r4(wlm.y()))
                         put(r4(wlm.z()))
                     })
