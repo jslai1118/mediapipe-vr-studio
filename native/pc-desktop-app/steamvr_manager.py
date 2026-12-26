@@ -29,7 +29,9 @@ PACKET_BYTE_LEN = 2092
 SHM_TOTAL_BYTES = 2108
 STATUS_MAGIC = 0x53545256
 STATUS_BYTES = 64
-FLAG_TRINUS_HEAD_6DOF = 1 << 3
+FREEPIE_SLOTS = 4
+FREEPIE_SLOT_BYTES = 28  # int32 data_id + 6 floats (yaw, pitch, roll, x, y, z)
+FREEPIE_TOTAL_BYTES = FREEPIE_SLOTS * FREEPIE_SLOT_BYTES  # 112 bytes
 
 ASCII_DRIVER_INSTALL_DIR = Path(r"C:\ProgramData\MediaPipeVR\driver\mediapipe_vr")
 
@@ -63,6 +65,7 @@ class SteamVRDiagnostics:
 class SteamVRSharedMemoryBridge:
     def __init__(self) -> None:
         self.seq = 0
+        self.freepie_data_id = 0
         self.is_windows = os.name == "nt"
         self._last_hb = 0
         self._last_hb_change_t = 0.0
@@ -74,18 +77,19 @@ class SteamVRSharedMemoryBridge:
             except Exception:
                 self.status_shm = None
             try:
-                self.freepie_shm = mmap.mmap(-1, 128, tagname="FreePIEDispatch")
+                # Official FreePIE IO shared memory name ("FPGeneric"), 4 slots x 28 bytes
+                self.freepie_shm = mmap.mmap(-1, FREEPIE_TOTAL_BYTES, tagname="FPGeneric")
             except Exception:
                 self.freepie_shm = None
         else:
             self.shm = mmap.mmap(-1, SHM_TOTAL_BYTES)
             self.status_shm = None
-            self.freepie_shm = None
+            self.freepie_shm = mmap.mmap(-1, FREEPIE_TOTAL_BYTES)
 
     def write_packet(self, raw_packet: bytes) -> bool:
         if len(raw_packet) != PACKET_BYTE_LEN:
             return False
-        magic, version, _seq, flags = struct.unpack_from("<4I", raw_packet, 0)
+        magic, version, _seq, _flags = struct.unpack_from("<4I", raw_packet, 0)
         if magic != PACKET_MAGIC or version != PACKET_VERSION:
             return False
 
@@ -95,14 +99,26 @@ class SteamVRSharedMemoryBridge:
         self.shm[16 : 16 + PACKET_BYTE_LEN] = raw_packet
         self.seq = (self.seq + 1) & ~1
         struct.pack_into("<I", self.shm, 0, self.seq)
-
-        if self.freepie_shm and (flags & FLAG_TRINUS_HEAD_6DOF):
-            hx, hy, hz = struct.unpack_from("<3f", raw_packet, 16)
-            try:
-                struct.pack_into("<6f", self.freepie_shm, 3 * 24, 0.0, 0.0, 0.0, hx, hy, hz)
-            except Exception:
-                pass
         return True
+
+    def write_freepie_head_pos(self, dx: float, dy: float, dz: float, slot_mode: str = "both") -> bool:
+        """Write relative Head 6DoF position into FreePIE IO (`FPGeneric`) for Trinus VR."""
+        if not self.freepie_shm:
+            return False
+        self.freepie_data_id = (self.freepie_data_id + 1) & 0x7FFFFFFF
+        if slot_mode == "slot0":
+            slots = (0,)
+        elif slot_mode == "slot1":
+            slots = (1,)
+        else:
+            slots = (0, 1)
+        try:
+            for idx in slots:
+                # struct freepie_io_shared_data { int32 data_id; float yaw, pitch, roll, x, y, z; }
+                struct.pack_into("<i6f", self.freepie_shm, idx * FREEPIE_SLOT_BYTES, self.freepie_data_id, 0.0, 0.0, 0.0, dx, dy, dz)
+            return True
+        except Exception:
+            return False
 
     def read_driver_status(self) -> DriverLiveStatus:
         if not self.status_shm:

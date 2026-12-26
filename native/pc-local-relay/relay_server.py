@@ -85,7 +85,7 @@ class SharedMemoryWriter:
         if self.is_windows:
             self.shm = mmap.mmap(-1, SHM_TOTAL_BYTES, tagname="Local\\MediaPipeVRSharedState")
             try:
-                self.freepie_shm = mmap.mmap(-1, 128, tagname="FreePIEDispatch")
+                self.freepie_shm = mmap.mmap(-1, 112, tagname="FPGeneric")
             except Exception:
                 self.freepie_shm = None
         else:
@@ -112,8 +112,9 @@ class SharedMemoryWriter:
         if self.freepie_shm and (flags & FLAG_TRINUS_HEAD_6DOF):
             hx, hy, hz = struct.unpack_from("<fff", raw_packet, 16)
             try:
-                slot3_offset = 3 * 24
-                struct.pack_into("<ffffff", self.freepie_shm, slot3_offset, 0.0, 0.0, 0.0, hx, hy, hz)
+                self.seq_fp = getattr(self, "seq_fp", 0) + 1
+                for slot in (0, 1):
+                    struct.pack_into("<i6f", self.freepie_shm, slot * 28, self.seq_fp, 0.0, 0.0, 0.0, hx, hy, hz)
             except Exception:
                 pass
 

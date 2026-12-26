@@ -119,6 +119,8 @@ class MediaPipeVRDesktopApp:
         self._latest_driver_status = DriverLiveStatus()
         self._latest_diag = get_steamvr_diagnostics()
         self._pipeline_fps = 0
+        self._head_origin: Optional[Tuple[float, float, float]] = None
+        self._latest_freepie_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
 
         self._build_styles()
@@ -340,10 +342,44 @@ class MediaPipeVRDesktopApp:
 
         self.trinus_6dof_var = tk.BooleanVar(value=self.cfg.enable_trinus_head_6dof)
         tk.Checkbutton(
-            tab, text="輸出頭部 6DoF 至 Trinus VR（FreePIE 共享記憶體）", variable=self.trinus_6dof_var,
+            tab, text="輸出頭部 6DoF 至 Trinus FreePIE IO (FPGeneric)", variable=self.trinus_6dof_var,
             bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD, activeforeground=FG,
             font=("Microsoft JhengHei UI", 9), command=self._apply_ui_cfg,
-        ).pack(anchor=tk.W, pady=(4, 0))
+        ).pack(anchor=tk.W, pady=(4, 2))
+
+        fp_slot_row = tk.Frame(tab, bg=CARD)
+        fp_slot_row.pack(fill=tk.X)
+        tk.Label(fp_slot_row, text="FreePIE 槽位:", bg=CARD, fg=MUTED, font=("Microsoft JhengHei UI", 8)).pack(side=tk.LEFT)
+        self.freepie_slot_var = tk.StringVar(value=self.cfg.trinus_freepie_slot)
+        for val, txt in (("both", "0+1同時"), ("slot0", "Slot0(CBVR)"), ("slot1", "Slot1(新版)")):
+            tk.Radiobutton(
+                fp_slot_row, text=txt, value=val, variable=self.freepie_slot_var,
+                bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD, activeforeground=SKY,
+                font=("Microsoft JhengHei UI", 8), command=self._apply_ui_cfg,
+            ).pack(side=tk.LEFT, padx=2)
+
+        fp_scale_row = tk.Frame(tab, bg=CARD)
+        fp_scale_row.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(fp_scale_row, text="倍率:", bg=CARD, fg=MUTED, font=("Microsoft JhengHei UI", 8)).pack(side=tk.LEFT)
+        self.freepie_scale_var = tk.DoubleVar(value=float(self.cfg.trinus_pos_scale))
+        for val, txt in ((1.0, "1x(公尺)"), (10.0, "10x"), (100.0, "100x(公分)")):
+            tk.Radiobutton(
+                fp_scale_row, text=txt, value=val, variable=self.freepie_scale_var,
+                bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD, activeforeground=SKY,
+                font=("Microsoft JhengHei UI", 8), command=self._apply_ui_cfg,
+            ).pack(side=tk.LEFT, padx=2)
+        self.freepie_invz_var = tk.BooleanVar(value=self.cfg.trinus_invert_z)
+        tk.Checkbutton(
+            fp_scale_row, text="反轉Z", variable=self.freepie_invz_var,
+            bg=CARD, fg=FG, selectcolor=CARD2, activebackground=CARD, activeforeground=FG,
+            font=("Microsoft JhengHei UI", 8), command=self._apply_ui_cfg,
+        ).pack(side=tk.RIGHT)
+
+        fp_act_row = tk.Frame(tab, bg=CARD)
+        fp_act_row.pack(fill=tk.X, pady=(2, 0))
+        self._btn(fp_act_row, "歸零頭部 6DoF 原點", "#0284c7", self._cmd_recenter_head).pack(side=tk.LEFT)
+        self.lbl_freepie_xyz = tk.Label(fp_act_row, text="FPGeneric: X+0.00 Y+0.00 Z+0.00", bg=CARD, fg=MUTED, font=("Consolas", 8))
+        self.lbl_freepie_xyz.pack(side=tk.RIGHT)
 
     # -------------------- Tab 3: Gesture Buttons & Smoothing --------------------
 
@@ -413,6 +449,9 @@ class MediaPipeVRDesktopApp:
             self.cfg.hand_source = self.hand_src_var.get()
             self.cfg.fbt_mode = self.fbt_var.get()
             self.cfg.enable_trinus_head_6dof = self.trinus_6dof_var.get()
+            self.cfg.trinus_freepie_slot = self.freepie_slot_var.get()
+            self.cfg.trinus_pos_scale = float(self.freepie_scale_var.get())
+            self.cfg.trinus_invert_z = self.freepie_invz_var.get()
             self.cfg.click_pinch_finger = self.click_finger_var.get()
             self.cfg.pinch_buttons_in_skeletal = self.pinch_btns_var.get()
             self.cfg.legacy_controller_emulation = self.legacy_var.get()
@@ -479,6 +518,12 @@ class MediaPipeVRDesktopApp:
         else:
             messagebox.showinfo("驅動日誌", f"尚無日誌檔（SteamVR 載入驅動後會建立於）：\n{p}")
 
+    def _cmd_recenter_head(self) -> None:
+        with self._state_lock:
+            self._head_origin = None
+            self._latest_freepie_xyz = (0.0, 0.0, 0.0)
+        self.bridge.write_freepie_head_pos(0.0, 0.0, 0.0, self.cfg.trinus_freepie_slot)
+
     def _cmd_refresh_diag(self) -> None:
         self._latest_diag = get_steamvr_diagnostics()
         self._render_diag_text()
@@ -491,6 +536,9 @@ class MediaPipeVRDesktopApp:
         self.compute_var.set(fresh.phone_compute_mode)
         self.hand_src_var.set(fresh.hand_source)
         self.fbt_var.set(fresh.fbt_mode)
+        self.freepie_slot_var.set(fresh.trinus_freepie_slot)
+        self.freepie_scale_var.set(fresh.trinus_pos_scale)
+        self.freepie_invz_var.set(fresh.trinus_invert_z)
         self.click_finger_var.set(fresh.click_pinch_finger)
         self.pinch_btns_var.set(fresh.pinch_buttons_in_skeletal)
         self.legacy_var.set(fresh.legacy_controller_emulation)
@@ -521,6 +569,7 @@ class MediaPipeVRDesktopApp:
                 right_h = self.right_solver.solve(rh_pts, 2, cfg, now_ms)
                 trackers = self.fbt_solver.solve([(0.0, 1.0, 0.0)] * 33, False, cfg, now_ms)[0]
                 head_6dof = (0.0, 1.55, 0.0)
+                body_tracked = False
                 hands_head_rel = True
             else:
                 if cfg.enable_pc_camera:
@@ -531,14 +580,28 @@ class MediaPipeVRDesktopApp:
                     obs_map[role] = p_obs
 
                 fused = self.fusion.fuse(obs_map, cfg, now_ms)
+                body_tracked = bool(fused["body_tracked"])
                 left_h = self.left_solver.solve(fused["left_hand_21"], fused["left_cams"], cfg, now_ms)
                 right_h = self.right_solver.solve(fused["right_hand_21"], fused["right_cams"], cfg, now_ms)
-                trackers, head_6dof = self.fbt_solver.solve(fused["body33"], fused["body_tracked"], cfg, now_ms)
+                trackers, head_6dof = self.fbt_solver.solve(fused["body33"], body_tracked, cfg, now_ms)
                 hands_head_rel = fused["hands_head_relative"]
 
             seq += 1
             raw = pack_shared_vr_packet(seq, left_h, right_h, trackers, head_6dof, hands_head_rel, cfg)
             self.bridge.write_packet(raw)
+
+            if cfg.enable_trinus_head_6dof and body_tracked:
+                with self._state_lock:
+                    if self._head_origin is None:
+                        self._head_origin = head_6dof
+                    ox, oy, oz = self._head_origin
+                scale = cfg.trinus_pos_scale
+                dx = (head_6dof[0] - ox) * scale
+                dy = (head_6dof[1] - oy) * scale
+                dz = (head_6dof[2] - oz) * (-scale if cfg.trinus_invert_z else scale)
+                self.bridge.write_freepie_head_pos(dx, dy, dz, cfg.trinus_freepie_slot)
+                with self._state_lock:
+                    self._latest_freepie_xyz = (dx, dy, dz)
             drv_st = self.bridge.read_driver_status()
 
             frames += 1
@@ -627,6 +690,9 @@ class MediaPipeVRDesktopApp:
 
         self.lbl_fps_badge.config(text=f"{fps} Hz")
         self.lbl_c300_status.config(text=self.vision_hub.c300_status)
+        with self._state_lock:
+            fx, fy, fz = self._latest_freepie_xyz
+        self.lbl_freepie_xyz.config(text=f"FPGeneric: X{fx:+.2f} Y{fy:+.2f} Z{fz:+.2f}")
 
         # Update pinch bars
         use_mid = self.cfg.click_pinch_finger != "index"

@@ -45,6 +45,7 @@ def run_selftest() -> int:
     pkt = pack_shared_vr_packet(1, lh, rh, trackers, h6, True, cfg)
     assert len(pkt) == 2092
     assert bridge.write_packet(pkt)
+    assert bridge.write_freepie_head_pos(0.12, -0.05, 0.08, 'both')
 
     time.sleep(0.3)
     rx.stop()

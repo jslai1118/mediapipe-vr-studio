@@ -11,7 +11,7 @@
 static constexpr uint32_t MPVR_PACKET_MAGIC = 0x56524D50u;   // "MPVR"
 static constexpr uint32_t MPVR_PACKET_VERSION = 1u;
 static constexpr uint32_t MPVR_STATUS_MAGIC = 0x53545256u;   // "VRTS"
-static constexpr uint32_t MPVR_DRIVER_VERSION_INT = 10200u;  // v1.2.0
+static constexpr uint32_t MPVR_DRIVER_VERSION_INT = 10201u;  // v1.2.1
 
 enum MPVRFlags : uint32_t {
     MPVR_FLAG_LEFT_TRACKED        = (1u << 0),
