@@ -20,13 +20,16 @@ import mmap
 import os
 from pathlib import Path
 import struct
+import sys
 import threading
 import time
 from typing import Set
 import webbrowser
 
 import websockets
-from websockets.server import WebSocketServerProtocol
+from typing import Any
+
+WebSocketServerProtocol = Any  # version-agnostic (websockets 12 legacy / 13+ new asyncio API)
 
 PACKET_MAGIC = 0x56524D50
 PACKET_VERSION = 1
@@ -173,12 +176,38 @@ class PhoneUDPProtocol(asyncio.DatagramProtocol):
             pass
 
 
+def resolve_web_dist() -> Path:
+    """Locate the bundled web console.
+
+    - PyInstaller one-file EXE (GitHub Actions release): files are unpacked into sys._MEIPASS/web-dist
+    - Portable zip: web-dist next to MediaPipeVRStudio.exe
+    - Git clone: <repo>/web-dist (after `npm run build`)
+    """
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(getattr(sys, "_MEIPASS", "")) / "web-dist")
+        candidates.append(Path(sys.executable).resolve().parent / "web-dist")
+    here = Path(__file__).resolve()
+    candidates.append(here.parent / "web-dist")
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "web-dist")
+    for c in candidates:
+        if (c / "index.html").exists():
+            return c
+    return candidates[-1]
+
+
 async def main() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    web_dist = repo_root / "web-dist"
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    web_dist = resolve_web_dist()
 
     print("=== MediaPipe VR Studio — Local Console & SteamVR Relay ===")
-    start_local_web_console(web_dist, auto_open=True)
+    selftest = "--selftest" in sys.argv
+    httpd = start_local_web_console(web_dist, auto_open=not selftest and "--no-browser" not in sys.argv)
     print(f" -> SteamVR Binary Bridge : ws://127.0.0.1:{BRIDGE_WS_PORT} (2092-byte SharedVRPacket -> mmap)")
     print(f" -> Phone Dual-Cam Bus    : ws://0.0.0.0:{PHONE_WS_PORT} & UDP :{PHONE_UDP_PORT}")
 
@@ -198,6 +227,13 @@ async def main() -> None:
         max_size=262144,
         origins=None,
     ):
+        if selftest:
+            await asyncio.sleep(2.0)
+            ok = httpd is not None and (web_dist / "index.html").exists()
+            print("SELFTEST_OK" if ok else "SELFTEST_FAIL (web console missing)")
+            if httpd is not None:
+                httpd.shutdown()
+            sys.exit(0 if ok else 2)
         await asyncio.Future()
 
 

@@ -7,6 +7,22 @@
 
 ---
 
+## 0. 最快上手（全部在 GitHub 上跑／打包）
+
+| 用途 | 位置 |
+|---|---|
+| 線上調試台（GitHub Pages，每次 push 自動部署） | https://jslai1118.github.io/mediapipe-vr-studio/ |
+| Windows 一鍵包（GitHub Actions 自動打包） | [Releases ➔ latest ➔ `MediaPipeVRStudio-win64.zip`](https://github.com/jslai1118/mediapipe-vr-studio/releases/tag/latest) |
+
+Windows 一鍵包內容：
+* `MediaPipeVRStudio.exe`：免裝 Python／Node。雙擊即開啟 **本機調試台 http://127.0.0.1:5173**（內建網頁，不受 HTTPS 混合內容限制）＋ SteamVR 共享記憶體橋接 `ws://127.0.0.1:8765` ＋ 手機雙鏡接收 `:8766 / UDP :8767`。
+* `mediapipe_vr/`：已編譯好的 SteamVR 驅動（`bin/win64/driver_mediapipe_vr.dll`）。
+* `install_driver.bat`：註冊驅動並開啟 `activateMultipleDrivers`（Trinus HMD 共存）。
+
+> 用 GitHub Pages（HTTPS）連本機橋接器時，Chrome 可能跳出「允許存取本機網路裝置」提示，請按允許；若被擋，改用 EXE 開出的 127.0.0.1:5173 本機調試台即可。
+
+---
+
 ## 1. 一鍵匯入 Google AI Studio (Build Mode) 調試
 
 本專案根目錄完全符合 Google AI Studio Build 規範（含 `metadata.json` 相機權限宣告、React 19 + TypeScript + Vite + `@mediapipe/tasks-vision` WebGPU + Three.js）：

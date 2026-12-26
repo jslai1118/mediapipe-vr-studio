@@ -20,6 +20,13 @@ target_include_directories(driver_mediapipe_vr PRIVATE
 set_target_properties(driver_mediapipe_vr PROPERTIES
     PREFIX ""
     OUTPUT_NAME "driver_mediapipe_vr"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/mediapipe_vr/bin/win64"
+    # $<1:...> stops MSVC multi-config generators from appending /Release
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_SOURCE_DIR}/mediapipe_vr/bin/win64>"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/mediapipe_vr/bin/linux64"
 )
+
+if(MSVC)
+    target_compile_definitions(driver_mediapipe_vr PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(driver_mediapipe_vr PRIVATE /utf-8)
+    set_property(TARGET driver_mediapipe_vr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()

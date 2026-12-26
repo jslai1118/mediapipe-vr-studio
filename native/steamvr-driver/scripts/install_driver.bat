@@ -9,7 +9,11 @@ if not exist "%STEAMVR_DIR%\bin\win64\vrpathreg.exe" (
     exit /b 1
 )
 
-set "DRIVER_ROOT=%~dp0..\mediapipe_vr"
+set "DRIVER_ROOT=%~dp0mediapipe_vr"
+if not exist "%DRIVER_ROOT%\driver.vrdrivermanifest" set "DRIVER_ROOT=%~dp0..\mediapipe_vr"
+if not exist "%DRIVER_ROOT%\bin\win64\driver_mediapipe_vr.dll" (
+    echo [WARN] driver_mediapipe_vr.dll not found in "%DRIVER_ROOT%\bin\win64". Download the GitHub Release zip.
+)
 "%STEAMVR_DIR%\bin\win64\vrpathreg.exe" adddriver "%DRIVER_ROOT%"
 
 echo.

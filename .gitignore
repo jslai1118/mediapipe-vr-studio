@@ -7,3 +7,4 @@ __pycache__/
 build/
 *.tsbuildinfo
 .DS_Store
+web-dist
