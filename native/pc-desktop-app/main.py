@@ -20,19 +20,27 @@ def run_selftest() -> int:
     from pc_vision import PCVisionHub
     from phone_receiver import PhoneMultiNodeHub
     from steamvr_manager import SteamVRSharedMemoryBridge, get_local_network_info
-    from ui_widgets import RoundedMaskCache, render_placeholder_stage, render_third_person_3d_stage
+    from ui_widgets import (
+        RoundedMaskCache,
+        render_liquid_glass_panel,
+        render_placeholder_stage,
+        render_third_person_3d_stage,
+        stamp_frosted_hud_pill,
+    )
     from version import DISPLAY_VERSION
 
     print(f"=== MediaPipe VR Studio {DISPLAY_VERSION} --selftest ===")
     cfg = StudioConfig(simulator_mode=True)
-    # Smoke-test v2.1 rounded UI renderer pipeline (no display required)
+    # Smoke-test v2.2 Liquid Glass optical shader & rounded stage pipeline (no display required)
     mask_cache = RoundedMaskCache()
     ph_img = mask_cache.apply(render_placeholder_stage(320, 180, "Test", "Sub"), radius=24)
+    ph_img = stamp_frosted_hud_pill(ph_img, (16, 140, 160, 168), dot_color="#22C55E")
+    lg_img = render_liquid_glass_panel(ph_img, (6, 6, 140, 174), radius=22)
     tp_img = mask_cache.apply(
         render_third_person_3d_stage(320, 180, None, False, (-0.2, 1.1, -0.3), (0.2, 1.1, -0.3), cfg.c300_pos, cfg.desk_pos, False),
         radius=24,
     )
-    assert ph_img.size == (320, 180) and tp_img.size == (320, 180)
+    assert ph_img.size == (320, 180) and lg_img.size == (320, 180) and tp_img.size == (320, 180)
     vision = PCVisionHub()
     if not vision.hand_bytes:
         print(f"SELFTEST_FAIL: models missing ({vision.models_error})")

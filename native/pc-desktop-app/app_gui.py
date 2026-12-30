@@ -1,11 +1,13 @@
 """
-Native Windows Desktop GUI for MediaPipe VR Studio v2.1 (Zero web browser required).
-Redesigned to match `電腦視角.pdf`:
-  - Deep matte charcoal (#1E1E1E) + vibrant warm orange (#FF8A3D) + jet-black & gray capsule pills
-  - Collapsible left menu: circular black orange-3-bar button <-> rounded gray drawer (`選單`, `儀錶板`, `視角`, `設定`)
-  - Camera Views (`視角`): 4 top capsule tabs (`電腦視角`, `手機主鏡`, `手機廣角`, `固定第三人稱`) + full rounded viewport
-  - Dashboard (`儀錶板`): live SteamVR / S20 FE / A54 / C300 telemetry, pinch HUD & one-click actions
-  - Settings (`設定`): clean dark rounded cards for multi-node compute, AG32C calibration, FBT/FreePIE & gesture tuning
+Native Windows Desktop GUI for MediaPipe VR Studio v2.2 (Zero web browser required).
+Liquid Glass & Precision Hardware Studio Edition:
+  - Deep obsidian canvas (#0E1015) + molten amber-orange glass (#FF8636) + smoked glass capsules
+  - Zero-reflow floating Liquid Glass sidebar: smoothly glides over the left edge with real-time
+    Gaussian frost, edge refraction, vibrancy boost & prismatic rim light — NEVER resizes or redraws main content!
+  - Camera Views (`視角`): 4 glossy top glass capsule tabs (`電腦視角`, `手機主鏡`, `手機廣角`, `固定第三人稱`)
+    + smooth rounded-corner viewport with frosted glass HUD badges & Fixed 3rd-Person 3D Stage
+  - Dashboard (`儀錶板`): elevated glass KPI cards, live pinch proximity meters, glossy quick actions & diagnostics
+  - Settings (`設定`): 100% custom glass controls (SegmentedGlassControl, GlassToggleSwitch, GlassSlider, GlassStepper)
 """
 
 from dataclasses import asdict
@@ -50,6 +52,7 @@ from ui_widgets import (
     BG_DARK,
     BLACK_PILL,
     BLACK_PILL_HOVER,
+    CARD_BORDER,
     GREEN,
     MONO_FONT,
     ORANGE,
@@ -59,20 +62,28 @@ from ui_widgets import (
     PILL_GRAY_HOVER,
     PURPLE,
     RED,
-    SIDEBAR_GRAY,
     SKY,
     SURFACE_CARD,
     SURFACE_INSET,
+    TEXT_DIM,
     TEXT_LIGHT,
     TEXT_MUTED,
     TEXT_WHITE,
     UI_FONT,
     CircleMenuButton,
+    GlassSlider,
+    GlassStepper,
+    GlassToggleSwitch,
+    LiquidGlassSidebar,
     PillButton,
+    PinchMeterBar,
     RoundedMaskCache,
     RoundedPanelFrame,
+    SegmentedGlassControl,
+    render_glass_capsule_image,
     render_placeholder_stage,
     render_third_person_3d_stage,
+    stamp_frosted_hud_pill,
 )
 from version import APP_VERSION, DISPLAY_VERSION
 
@@ -97,6 +108,10 @@ VIEW_TABS = [
     ("phone_uw", "手機廣角"),
     ("third_person", "固定第三人稱"),
 ]
+
+DRAWER_W = 236
+DRAWER_OPEN_X = 10
+DRAWER_CLOSED_X = -240
 
 
 def _config_path() -> Path:
@@ -131,8 +146,8 @@ class MediaPipeVRDesktopApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"MediaPipe VR Studio {DISPLAY_VERSION}")
-        self.root.geometry("1280x720")
-        self.root.minsize(1020, 620)
+        self.root.geometry("1280x760")
+        self.root.minsize(1060, 660)
         self.root.configure(bg=BG_DARK)
 
         self.cfg = load_config()
@@ -156,11 +171,15 @@ class MediaPipeVRDesktopApp:
         if self.cfg.enable_pc_camera:
             self.vision_hub.start_pc_camera(self.cfg.pc_camera_index)
 
-        # Navigation & UI state
+        # Navigation & zero-reflow Liquid Glass drawer state
         self._sidebar_open = False
+        self._sidebar_anim_id: Optional[str] = None
+        self._sidebar_cur_x: float = float(DRAWER_CLOSED_X)
+        self._sidebar_last_glass_ts: float = 0.0
         self._current_page = "views"  # 'views' | 'dashboard' | 'settings'
-        self._current_view = "pc"  # 'pc' | 'phone_main' | 'phone_uw' | 'third_person'
+        self._current_view = "pc"     # 'pc' | 'phone_main' | 'phone_uw' | 'third_person'
         self._third_person_prefer_3d = False
+        self._last_viewport_img: Optional[Image.Image] = None
 
         # Shared telemetry read by UI timer
         self._stop = threading.Event()
@@ -188,17 +207,17 @@ class MediaPipeVRDesktopApp:
         self._calib_desk_samples: List[CameraObservation] = []
         self._calib_status_text = self._format_calib_summary()
 
-        self._nav_buttons: Dict[str, PillButton] = {}
         self._view_tab_buttons: Dict[str, PillButton] = {}
+        self._kpi_dots: Dict[str, tk.Canvas] = {}
 
         self._build_root_shell()
-        self._apply_sidebar_layout()
         self._switch_page("views")
 
         self._worker = threading.Thread(target=self._tracking_loop, daemon=True, name="Tracking60Hz")
         self._worker.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Escape>", lambda _e: self._set_sidebar_open(False) if self._sidebar_open else None)
         self._ui_tick()
         self._diag_tick()
 
@@ -220,72 +239,17 @@ class MediaPipeVRDesktopApp:
         side_txt = "AG32C 左側" if c.desk_phone_side == "left" else "AG32C 右側"
         return f"尚未執行自動校正（預設：C300 高 1.32m + A54 {side_txt} 高 0.86m）"
 
-    # -------------------- Root Shell Layout (Matches 電腦視角.pdf Page 1 & Page 2) --------------------
+    # -------------------- Root Shell Layout (Zero-Reflow Floating Liquid Glass) --------------------
 
     def _build_root_shell(self) -> None:
         self.shell = tk.Frame(self.root, bg=BG_DARK)
         self.shell.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Expanded Left Rounded Gray Sidebar Drawer (Page 2)
-        self.sidebar_drawer = RoundedPanelFrame(
-            self.shell,
-            fill=SIDEBAR_GRAY,
-            parent_bg=BG_DARK,
-            radius=28,
-            pad_x=10,
-            pad_y=14,
-            width=204,
-        )
-        sb_in = self.sidebar_drawer.inner
-        nav_specs = [
-            ("toggle", "選單", "menu", self._toggle_sidebar),
-            ("dashboard", "儀錶板", "dashboard", lambda: self._switch_page("dashboard")),
-            ("views", "視角", "eye", lambda: self._switch_page("views")),
-            ("settings", "設定", "settings", lambda: self._switch_page("settings")),
-        ]
-        for key, label, icon, cmd in nav_specs:
-            btn = PillButton(
-                sb_in,
-                text=label,
-                height=62,
-                width=180,
-                parent_bg=SIDEBAR_GRAY,
-                fill=BLACK_PILL,
-                hover_fill=BLACK_PILL_HOVER,
-                active_fill=BLACK_PILL,
-                text_color=ORANGE,
-                active_text_color=ORANGE,
-                active_border_color=ORANGE if key != "toggle" else None,
-                icon_name=icon,
-                icon_color=ORANGE,
-                font_size=14,
-                bold=True,
-                active=(key == "views"),
-                command=cmd,
-            )
-            btn.pack(fill=tk.X, pady=(0, 10))
-            if key != "toggle":
-                self._nav_buttons[key] = btn
-
-        # Subtle version footer at bottom of expanded gray sidebar
-        tk.Label(
-            sb_in,
-            text=f"MediaPipe VR\n{DISPLAY_VERSION}",
-            bg=SIDEBAR_GRAY,
-            fg="#2E2E2E",
-            font=(UI_FONT, 8, "bold"),
-            justify=tk.CENTER,
-        ).pack(side=tk.BOTTOM, pady=(6, 4))
-
-        # 2. Right Main Content Area
+        # Main Content Area is FIXED ONCE — NEVER resized, unpacked, or reflowed when toggling menu!
         self.main_area = tk.Frame(self.shell, bg=BG_DARK)
+        self.main_area.pack(fill=tk.BOTH, expand=True, padx=(88, 36), pady=(10, 14))
 
-        # Collapsed Hamburger Circle (Page 1: placed at top-left when sidebar is collapsed)
-        self.collapsed_menu_btn = CircleMenuButton(
-            self.shell, size=62, parent_bg=BG_DARK, command=self._toggle_sidebar
-        )
-
-        # Three full pages inside main_area
+        # Three full pages inside fixed main_area
         self.page_views = tk.Frame(self.main_area, bg=BG_DARK)
         self.page_dashboard = tk.Frame(self.main_area, bg=BG_DARK)
         self.page_settings = tk.Frame(self.main_area, bg=BG_DARK)
@@ -294,34 +258,176 @@ class MediaPipeVRDesktopApp:
         self._build_page_dashboard()
         self._build_page_settings()
 
-    def _toggle_sidebar(self) -> None:
-        self._sidebar_open = not self._sidebar_open
-        self._apply_sidebar_layout()
+        # Top-left Liquid Glass circular menu button (sits cleanly in the 88px left rail)
+        self.collapsed_menu_btn = CircleMenuButton(
+            self.shell, size=60, parent_bg=BG_DARK, command=self._toggle_sidebar
+        )
+        self.collapsed_menu_btn.place(x=14, y=10)
+        tk.Misc.lift(self.collapsed_menu_btn)
 
-    def _apply_sidebar_layout(self) -> None:
-        self.sidebar_drawer.pack_forget()
-        self.main_area.pack_forget()
-        self.collapsed_menu_btn.place_forget()
+        # Floating Liquid Glass Sidebar Overlay (placed OVER shell, zero reflow!)
+        self.sidebar_drawer = LiquidGlassSidebar(
+            self.shell,
+            width=DRAWER_W,
+            version_text=DISPLAY_VERSION,
+            on_toggle=self._toggle_sidebar,
+            on_select_page=self._on_sidebar_select_page,
+        )
 
+        # Close floating drawer gently when clicking on main viewport / background
+        self.viewport_canvas.bind("<Button-1>", self._on_outside_click, add="+")
+        self.shell.bind("<Configure>", self._on_shell_resize)
+
+    def _on_shell_resize(self, _ev=None) -> None:
+        if self._sidebar_open or self._sidebar_cur_x > DRAWER_CLOSED_X + 4:
+            self._place_sidebar_at(int(round(self._sidebar_cur_x)), force_glass=True)
+
+    def _on_outside_click(self, _ev=None) -> None:
         if self._sidebar_open:
-            # Page 2 exact composition: rounded gray sidebar left + content pushed cleanly right
-            self.sidebar_drawer.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 12), pady=(8, 8))
-            self.main_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12), pady=(8, 10))
-            # In views page, align viewport edge-to-edge with top pills (Page 2)
-            self.views_top_bar.pack_configure(padx=(0, 0))
-            self.viewport_host.pack_configure(padx=(0, 0))
+            self._set_sidebar_open(False)
+
+    def _on_sidebar_select_page(self, page: str) -> None:
+        self._switch_page(page)
+        # Keep sidebar responsive and re-composite glass over the newly selected page
+        if self._sidebar_open:
+            self.root.after(20, lambda: self._refresh_sidebar_glass(force=True))
+
+    def _toggle_sidebar(self) -> None:
+        self._set_sidebar_open(not self._sidebar_open)
+
+    def _set_sidebar_open(self, target_open: bool, instant: bool = False) -> None:
+        self._sidebar_open = target_open
+        if self._sidebar_anim_id is not None:
+            try:
+                self.root.after_cancel(self._sidebar_anim_id)
+            except Exception:
+                pass
+            self._sidebar_anim_id = None
+
+        if instant:
+            if target_open:
+                self._sidebar_cur_x = float(DRAWER_OPEN_X)
+                self._place_sidebar_at(DRAWER_OPEN_X, force_glass=True)
+            else:
+                self._sidebar_cur_x = float(DRAWER_CLOSED_X)
+                self.sidebar_drawer.place_forget()
+                tk.Misc.lift(self.collapsed_menu_btn)
+            return
+
+        # Smooth 135ms ease-out cubic glide — main content NEVER moves or redraws!
+        start_x = self._sidebar_cur_x
+        end_x = float(DRAWER_OPEN_X if target_open else DRAWER_CLOSED_X)
+        t_start = time.monotonic()
+        duration = 0.14
+
+        def step() -> None:
+            if self._stop.is_set():
+                return
+            u = min(1.0, (time.monotonic() - t_start) / duration)
+            ease = 1.0 - (1.0 - u) ** 3
+            cx = start_x + (end_x - start_x) * ease
+            self._sidebar_cur_x = cx
+            if not target_open and u >= 1.0:
+                self.sidebar_drawer.place_forget()
+                tk.Misc.lift(self.collapsed_menu_btn)
+                self._sidebar_anim_id = None
+                return
+            self._place_sidebar_at(int(round(cx)), force_glass=True)
+            if u < 1.0:
+                self._sidebar_anim_id = self.root.after(14, step)
+            else:
+                self._sidebar_anim_id = None
+
+        step()
+
+    def _place_sidebar_at(self, drawer_x: int, force_glass: bool = False) -> None:
+        sh = max(320, self.shell.winfo_height())
+        drawer_y = 6
+        drawer_h = max(300, sh - 12)
+        self._refresh_sidebar_glass(drawer_x=drawer_x, drawer_y=drawer_y, drawer_h=drawer_h, force=force_glass)
+        self.sidebar_drawer.place(x=drawer_x, y=drawer_y, width=DRAWER_W, height=drawer_h)
+        tk.Misc.lift(self.sidebar_drawer)
+
+    def _compose_sidebar_backdrop(self, drawer_x: int, drawer_y: int, drawer_w: int, drawer_h: int) -> Image.Image:
+        """
+        Builds a pixel-aligned snapshot of what lies literally behind the floating Liquid Glass drawer:
+          - On `視角` page: live glowing `電腦視角` pill + actual live camera/3D viewport pixels!
+          - On `儀錶板` / `設定` pages: aligned elevated card geometry + ambient warm studio glow!
+        Result: true seamless rounded corners AND real live refraction through frosted Liquid Glass!
+        """
+        r0, g0, b0 = 14, 16, 21  # BG_DARK
+        bg = Image.new("RGB", (drawer_w, drawer_h), (r0, g0, b0))
+
+        shell_rx = self.shell.winfo_rootx()
+        shell_ry = self.shell.winfo_rooty()
+
+        if self._current_page == "views":
+            # 1. Paste exact pixel-aligned slice of the first top tab (`電腦視角`) behind the drawer
+            pc_btn = self._view_tab_buttons.get("pc")
+            if pc_btn is not None and pc_btn.winfo_width() > 20:
+                tx = (pc_btn.winfo_rootx() - shell_rx) - drawer_x
+                ty = (pc_btn.winfo_rooty() - shell_ry) - drawer_y
+                tw, th = pc_btn.winfo_width(), pc_btn.winfo_height()
+                is_act = (self._current_view == "pc")
+                tab_img = render_glass_capsule_image(
+                    tw, th,
+                    fill=ORANGE if is_act else PILL_GRAY,
+                    parent_bg=BG_DARK,
+                    gloss=True,
+                    luminous=is_act,
+                )
+                bg.paste(tab_img, (tx, ty))
+
+            # 2. Paste exact pixel-aligned live slice of the rounded camera/3D viewport behind the drawer
+            if self._last_viewport_img is not None and self.viewport_canvas.winfo_width() > 40:
+                vx = (self.viewport_canvas.winfo_rootx() - shell_rx) - drawer_x
+                vy = (self.viewport_canvas.winfo_rooty() - shell_ry) - drawer_y
+                bg.paste(self._last_viewport_img, (vx, vy))
         else:
-            # Page 1 exact composition: floating black circle top-left + centered 4 top pills & rounded viewport
-            self.main_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(88, 88), pady=(8, 12))
-            self.collapsed_menu_btn.place(x=14, y=10)
-            tk.Misc.lift(self.collapsed_menu_btn)
-            self.views_top_bar.pack_configure(padx=(0, 0))
-            self.viewport_host.pack_configure(padx=(0, 0))
+            # Dashboard / Settings: composite subtle pixel-aligned glass card reflections + warm header glow
+            draw = ImageDraw.Draw(bg)
+            mx = 88 - drawer_x
+            if mx < drawer_w:
+                # Warm orange glow bleeding from the page title ("儀錶板" / "設定")
+                yy = np.linspace(0, drawer_h - 1, drawer_h, dtype=np.float32)[:, None]
+                xx = np.linspace(0, drawer_w - 1, drawer_w, dtype=np.float32)[None, :]
+                g_hdr = np.exp(-(((xx - (mx + 56)) / 95.0) ** 2 + ((yy - 26.0) / 34.0) ** 2))
+                g_btn = np.exp(-(((xx - (mx + 70)) / 90.0) ** 2 + ((yy - 275.0) / 55.0) ** 2)) if self._current_page == "dashboard" else 0.0
+                arr = np.asarray(bg, dtype=np.float32)
+                arr[:, :, 0] = np.clip(arr[:, :, 0] + g_hdr * 135.0 + g_btn * 145.0, 0, 255)
+                arr[:, :, 1] = np.clip(arr[:, :, 1] + g_hdr * 66.0 + g_btn * 68.0, 0, 255)
+                arr[:, :, 2] = np.clip(arr[:, :, 2] + g_hdr * 24.0 + g_btn * 26.0, 0, 255)
+                bg = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+                draw = ImageDraw.Draw(bg)
+                # Subtle card silhouettes at exact Y ranges so frosted glass shows realistic depth bands
+                if self._current_page == "dashboard":
+                    for y0, y1 in ((56, 148), (158, 244), (306, drawer_h - 18)):
+                        draw.rounded_rectangle((mx, y0, drawer_w + 40, y1), radius=20, fill=(26, 31, 42))
+                else:
+                    for y0, y1 in ((56, 286), (296, drawer_h - 18)):
+                        draw.rounded_rectangle((mx, y0, drawer_w + 40, y1), radius=22, fill=(26, 31, 42))
+
+        return bg
+
+    def _refresh_sidebar_glass(
+        self,
+        drawer_x: Optional[int] = None,
+        drawer_y: int = 6,
+        drawer_h: Optional[int] = None,
+        force: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        if not force and (now - self._sidebar_last_glass_ts) < 0.065:
+            return
+        self._sidebar_last_glass_ts = now
+        dx = int(round(self._sidebar_cur_x)) if drawer_x is None else drawer_x
+        dh = max(300, self.shell.winfo_height() - 12) if drawer_h is None else drawer_h
+        backdrop = self._compose_sidebar_backdrop(dx, drawer_y, DRAWER_W, dh)
+        self.sidebar_drawer.render(backdrop_rgb=backdrop, height=dh)
 
     def _switch_page(self, page: str) -> None:
         self._current_page = page
-        for key, btn in self._nav_buttons.items():
-            btn.set_active(key == page)
+        self.sidebar_drawer.set_active_page(page)
         for frame in (self.page_views, self.page_dashboard, self.page_settings):
             frame.pack_forget()
         if page == "views":
@@ -332,12 +438,12 @@ class MediaPipeVRDesktopApp:
         elif page == "settings":
             self.page_settings.pack(fill=tk.BOTH, expand=True)
 
-    # -------------------- Page 1: 視角 (Exact Match to 電腦視角.pdf Pages 1 & 2) --------------------
+    # -------------------- Page 1: 視角 (Liquid Glass Top Pills + Rounded Viewport) --------------------
 
     def _build_page_views(self) -> None:
-        # Top 4 equal-width capsule pills: 電腦視角 | 手機主鏡 | 手機廣角 | 固定第三人稱
+        # Top 4 equal-width glossy Liquid Glass capsule pills: 電腦視角 | 手機主鏡 | 手機廣角 | 固定第三人稱
         self.views_top_bar = tk.Frame(self.page_views, bg=BG_DARK, height=62)
-        self.views_top_bar.pack(fill=tk.X, pady=(0, 12))
+        self.views_top_bar.pack(fill=tk.X, pady=(0, 14))
         for col in range(4):
             self.views_top_bar.grid_columnconfigure(col, weight=1, uniform="vtabs")
 
@@ -345,7 +451,7 @@ class MediaPipeVRDesktopApp:
             btn = PillButton(
                 self.views_top_bar,
                 text=title,
-                height=58,
+                height=56,
                 width=220,
                 parent_bg=BG_DARK,
                 fill=PILL_GRAY,
@@ -358,12 +464,12 @@ class MediaPipeVRDesktopApp:
                 active=(key == self._current_view),
                 command=lambda k=key: self._select_view_tab(k),
             )
-            pad_l = 0 if idx == 0 else 6
-            pad_r = 0 if idx == 3 else 6
+            pad_l = 0 if idx == 0 else 7
+            pad_r = 0 if idx == 3 else 7
             btn.grid(row=0, column=idx, sticky="ew", padx=(pad_l, pad_r))
             self._view_tab_buttons[key] = btn
 
-        # Massive smooth rounded-corner viewport filling the rest of the window
+        # Massive smooth rounded-corner viewport with subtle glass bezel
         self.viewport_host = tk.Frame(self.page_views, bg=BG_DARK)
         self.viewport_host.pack(fill=tk.BOTH, expand=True)
 
@@ -371,29 +477,26 @@ class MediaPipeVRDesktopApp:
         self.viewport_canvas.pack(fill=tk.BOTH, expand=True)
         self._vp_img_id = self.viewport_canvas.create_image(0, 0, anchor=tk.NW)
         self._vp_center_title_id = self.viewport_canvas.create_text(
-            400, 220, text="", fill=TEXT_WHITE, font=(UI_FONT, 16, "bold"), justify=tk.CENTER
+            400, 220, text="", fill=TEXT_WHITE, font=(UI_FONT, 17, "bold"), justify=tk.CENTER
         )
         self._vp_center_sub_id = self.viewport_canvas.create_text(
-            400, 258, text="", fill=TEXT_MUTED, font=(UI_FONT, 11), justify=tk.CENTER
+            400, 258, text="", fill=TEXT_MUTED, font=(UI_FONT, 10), justify=tk.CENTER
         )
-        # Subtle top-left legend HUD (used by 固定第三人稱 3D stage so text never obscures the skeleton)
-        self._vp_top_bg_id = self.viewport_canvas.create_rectangle(0, 0, 0, 0, fill="#111317", outline="")
+        # ClearType text rendered cleanly on top of our PIL frosted glass HUD pills!
         self._vp_top_txt_id = self.viewport_canvas.create_text(
-            28, 22, text="", fill=TEXT_LIGHT, anchor=tk.NW, font=(UI_FONT, 9, "bold")
+            36, 26, text="", fill=TEXT_LIGHT, anchor=tk.NW, font=(UI_FONT, 9, "bold")
         )
-        # Subtle bottom-left status overlay inside the rounded canvas (clears the 30px rounded corner)
-        self._vp_hud_bg_id = self.viewport_canvas.create_rectangle(0, 0, 0, 0, fill="#111317", outline="")
         self._vp_hud_txt_id = self.viewport_canvas.create_text(
-            28, 24, text="", fill=TEXT_LIGHT, anchor=tk.SW, font=(MONO_FONT, 9, "bold")
+            46, 24, text="", fill=TEXT_LIGHT, anchor=tk.SW, font=(MONO_FONT, 9, "bold")
         )
 
-        # Contextual floating pill CTA (e.g. "開啟 C300 鏡頭" when C300 is off, or "切換 3D／A54" in 固定第三人稱)
+        # Contextual glossy molten-orange CTA pill
         self.vp_action_btn = PillButton(
             self.viewport_host,
             text="啟用電腦 C300 鏡頭",
-            height=40,
-            width=190,
-            parent_bg="#16181C",
+            height=42,
+            width=204,
+            parent_bg="#232938",
             fill=ORANGE,
             hover_fill=ORANGE_HOVER,
             active_fill=ORANGE,
@@ -408,6 +511,8 @@ class MediaPipeVRDesktopApp:
         self._current_view = key
         for k, btn in self._view_tab_buttons.items():
             btn.set_active(k == key)
+        if self._sidebar_open:
+            self.root.after(20, lambda: self._refresh_sidebar_glass(force=True))
 
     def _on_vp_action_click(self) -> None:
         if self._current_view == "pc" and not self.cfg.enable_pc_camera:
@@ -418,11 +523,11 @@ class MediaPipeVRDesktopApp:
         elif self._current_view in ("phone_main", "phone_uw"):
             self._switch_page("dashboard")
 
-    # -------------------- Page 2: 儀錶板 (Dashboard — Unified Dark Charcoal + Orange Style) --------------------
+    # -------------------- Page 2: 儀錶板 (Elevated Glass Telemetry Dashboard) --------------------
 
     def _build_page_dashboard(self) -> None:
         hdr = tk.Frame(self.page_dashboard, bg=BG_DARK)
-        hdr.pack(fill=tk.X, pady=(4, 10))
+        hdr.pack(fill=tk.X, pady=(4, 12))
         tk.Label(
             hdr, text="儀錶板  ·  即時追蹤與多機狀態", bg=BG_DARK, fg=ORANGE,
             font=(UI_FONT, 16, "bold"),
@@ -432,30 +537,36 @@ class MediaPipeVRDesktopApp:
         )
         self.lbl_dash_ver.pack(side=tk.RIGHT)
 
-        # Row 1: 4 Rounded KPI Cards
+        # Row 1: 4 Elevated Dark-Glass KPI Cards with glowing status indicator dots
         kpi_row = tk.Frame(self.page_dashboard, bg=BG_DARK)
         kpi_row.pack(fill=tk.X, pady=(0, 10))
         for c in range(4):
             kpi_row.grid_columnconfigure(c, weight=1, uniform="kpi")
 
-        self.kpi_steamvr_val, self.kpi_steamvr_sub = self._make_kpi_card(kpi_row, 0, "SteamVR 驅動")
-        self.kpi_hmd_val, self.kpi_hmd_sub = self._make_kpi_card(kpi_row, 1, "頭顯 HMD (S20 FE)")
-        self.kpi_desk_val, self.kpi_desk_sub = self._make_kpi_card(kpi_row, 2, "桌面基地台 (A54)")
-        self.kpi_fbt_val, self.kpi_fbt_sub = self._make_kpi_card(kpi_row, 3, "全身 FBT / C300")
+        self.kpi_steamvr_val, self.kpi_steamvr_sub = self._make_kpi_card(kpi_row, 0, "steamvr", "SteamVR 驅動")
+        self.kpi_hmd_val, self.kpi_hmd_sub = self._make_kpi_card(kpi_row, 1, "hmd", "頭顯 HMD (S20 FE)")
+        self.kpi_desk_val, self.kpi_desk_sub = self._make_kpi_card(kpi_row, 2, "desk", "桌面基地台 (A54)")
+        self.kpi_fbt_val, self.kpi_fbt_sub = self._make_kpi_card(kpi_row, 3, "fbt", "全身 FBT / C300")
 
-        # Row 2: Live Hand Pinch & Hybrid Handoff Telemetry Card
-        pinch_panel = RoundedPanelFrame(self.page_dashboard, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=20, pad_x=16, pad_y=12, height=84)
+        # Row 2: Live Hand Pinch Telemetry + Dual Animated Proximity Meter Bars
+        pinch_panel = RoundedPanelFrame(self.page_dashboard, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=20, pad_x=16, pad_y=12, height=96)
         pinch_panel.pack(fill=tk.X, pady=(0, 10))
+
         self.lbl_left_pinch = tk.Label(
-            pinch_panel.inner, text="左手：未偵測", bg=SURFACE_CARD, fg=ORANGE, font=(MONO_FONT, 11, "bold"), anchor=tk.W
+            pinch_panel.inner, text="左手：未偵測", bg=SURFACE_CARD, fg=ORANGE, font=(MONO_FONT, 10, "bold"), anchor=tk.W
         )
         self.lbl_left_pinch.pack(fill=tk.X)
-        self.lbl_right_pinch = tk.Label(
-            pinch_panel.inner, text="右手：未偵測", bg=SURFACE_CARD, fg=SKY, font=(MONO_FONT, 11, "bold"), anchor=tk.W
-        )
-        self.lbl_right_pinch.pack(fill=tk.X, pady=(4, 0))
+        self.bar_left_pinch = PinchMeterBar(pinch_panel.inner, accent=ORANGE, parent_bg=SURFACE_CARD, height=7)
+        self.bar_left_pinch.pack(fill=tk.X, pady=(3, 8))
 
-        # Row 3: Quick Action Capsule Buttons
+        self.lbl_right_pinch = tk.Label(
+            pinch_panel.inner, text="右手：未偵測", bg=SURFACE_CARD, fg=SKY, font=(MONO_FONT, 10, "bold"), anchor=tk.W
+        )
+        self.lbl_right_pinch.pack(fill=tk.X)
+        self.bar_right_pinch = PinchMeterBar(pinch_panel.inner, accent=SKY, parent_bg=SURFACE_CARD, height=7)
+        self.bar_right_pinch.pack(fill=tk.X, pady=(3, 0))
+
+        # Row 3: 6 Glossy Liquid Glass Action Pills
         act_row = tk.Frame(self.page_dashboard, bg=BG_DARK)
         act_row.pack(fill=tk.X, pady=(0, 10))
         for c in range(6):
@@ -469,10 +580,10 @@ class MediaPipeVRDesktopApp:
                 active_fill=ORANGE,
                 text_color=TEXT_WHITE if primary else ORANGE,
                 active_text_color=TEXT_WHITE,
-                border_color=None if primary else "#444444",
+                border_color=None if primary else CARD_BORDER,
                 font_size=10, bold=True, command=cmd,
             )
-            b.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 4, 0 if col == 5 else 4))
+            b.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 5, 0 if col == 5 else 5))
             return b
 
         add_act(0, "安裝／修復驅動", True, self._cmd_install_driver)
@@ -489,7 +600,6 @@ class MediaPipeVRDesktopApp:
         bot.grid_columnconfigure(1, weight=1, uniform="bot")
         bot.grid_rowconfigure(0, weight=1)
 
-        # Left card: Multi-Node Network & Calibration Status
         left_card = RoundedPanelFrame(bot, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=22, pad_x=16, pad_y=14)
         left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         lin = left_card.inner
@@ -501,24 +611,23 @@ class MediaPipeVRDesktopApp:
         self.lbl_net_info.pack(fill=tk.X, pady=(6, 8))
         self.nodes_box = tk.Text(
             lin, height=8, bg=SURFACE_INSET, fg=TEXT_LIGHT, relief=tk.FLAT, padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#383838", highlightcolor=ORANGE,
+            highlightthickness=1, highlightbackground=CARD_BORDER, highlightcolor=ORANGE,
             font=(MONO_FONT, 9), wrap=tk.WORD, state=tk.DISABLED,
         )
         self.nodes_box.pack(fill=tk.BOTH, expand=True)
         self.lbl_dash_calib = tk.Label(
             lin, text=self._calib_status_text, bg=SURFACE_CARD, fg=TEXT_MUTED,
-            font=(UI_FONT, 8), justify=tk.LEFT, anchor=tk.W, wraplength=460,
+            font=(UI_FONT, 8), justify=tk.LEFT, anchor=tk.W, wraplength=480,
         )
         self.lbl_dash_calib.pack(fill=tk.X, pady=(8, 0))
 
-        # Right card: SteamVR 90Hz Diagnostics
         right_card = RoundedPanelFrame(bot, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=22, pad_x=16, pad_y=14)
         right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         rin = right_card.inner
         tk.Label(rin, text="SteamVR 90Hz 雙向連線診斷", bg=SURFACE_CARD, fg=ORANGE, font=(UI_FONT, 10, "bold")).pack(anchor=tk.W)
         self.diag_box = tk.Text(
             rin, height=10, bg=SURFACE_INSET, fg=TEXT_LIGHT, relief=tk.FLAT, padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#383838", highlightcolor=ORANGE,
+            highlightthickness=1, highlightbackground=CARD_BORDER, highlightcolor=ORANGE,
             font=(MONO_FONT, 9), wrap=tk.WORD, state=tk.DISABLED,
         )
         self.diag_box.pack(fill=tk.BOTH, expand=True, pady=(6, 8))
@@ -532,39 +641,49 @@ class MediaPipeVRDesktopApp:
                 d_btns, text=txt, height=36, width=110, parent_bg=SURFACE_CARD,
                 fill=BLACK_PILL, hover_fill=BLACK_PILL_HOVER, active_fill=ORANGE,
                 text_color=RED if col == 2 else ORANGE, active_text_color=TEXT_WHITE,
-                font_size=9, bold=True, command=cmd,
+                border_color=CARD_BORDER, font_size=9, bold=True, command=cmd,
             ).grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 4, 0 if col == 2 else 4))
 
-    def _make_kpi_card(self, parent: tk.Widget, col: int, title: str) -> Tuple[tk.Label, tk.Label]:
+    def _make_kpi_card(self, parent: tk.Widget, col: int, key: str, title: str) -> Tuple[tk.Label, tk.Label]:
         card = RoundedPanelFrame(parent, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=20, pad_x=14, pad_y=12, height=92)
         card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 5, 0 if col == 3 else 5))
-        tk.Label(card.inner, text=title, bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 9, "bold"), anchor=tk.W).pack(fill=tk.X)
+        top_r = tk.Frame(card.inner, bg=SURFACE_CARD)
+        top_r.pack(fill=tk.X)
+        dot = tk.Canvas(top_r, width=10, height=10, bg=SURFACE_CARD, highlightthickness=0, bd=0)
+        dot.pack(side=tk.LEFT, padx=(0, 6))
+        dot.create_oval(1, 1, 9, 9, fill=TEXT_DIM, outline="", tags="dot")
+        self._kpi_dots[key] = dot
+        tk.Label(top_r, text=title, bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 9, "bold"), anchor=tk.W).pack(side=tk.LEFT)
         val = tk.Label(card.inner, text="檢查中...", bg=SURFACE_CARD, fg=TEXT_WHITE, font=(UI_FONT, 13, "bold"), anchor=tk.W)
-        val.pack(fill=tk.X, pady=(2, 0))
-        sub = tk.Label(card.inner, text="-", bg=SURFACE_CARD, fg=ORANGE, font=(MONO_FONT, 8), anchor=tk.W)
+        val.pack(fill=tk.X, pady=(4, 0))
+        sub = tk.Label(card.inner, text="-", bg=SURFACE_CARD, fg=ORANGE_MUTED, font=(MONO_FONT, 8), anchor=tk.W)
         sub.pack(fill=tk.X, pady=(2, 0))
         return val, sub
 
-    # -------------------- Page 3: 設定 (Settings — Clean 2-Column Scrollable Dark Cards) --------------------
+    def _set_kpi_dot(self, key: str, color: str) -> None:
+        dot = self._kpi_dots.get(key)
+        if dot is not None:
+            dot.itemconfigure("dot", fill=color)
+
+    # -------------------- Page 3: 設定 (100% Custom Glass Controls — Zero Retro Tk!) --------------------
 
     def _build_page_settings(self) -> None:
         hdr = tk.Frame(self.page_settings, bg=BG_DARK)
         hdr.pack(fill=tk.X, pady=(4, 10))
         tk.Label(hdr, text="設定  ·  多機鏡頭、AG32C 校正與手勢參數", bg=BG_DARK, fg=ORANGE, font=(UI_FONT, 16, "bold")).pack(side=tk.LEFT)
         PillButton(
-            hdr, text="恢復預設參數", height=36, width=130, parent_bg=BG_DARK,
-            fill=SURFACE_CARD, hover_fill=PILL_GRAY, text_color=ORANGE, font_size=9, bold=True,
-            command=self._cmd_reset_defaults,
+            hdr, text="恢復預設參數", height=36, width=134, parent_bg=BG_DARK,
+            fill=SURFACE_CARD, hover_fill=PILL_GRAY, text_color=ORANGE, border_color=CARD_BORDER,
+            font_size=9, bold=True, command=self._cmd_reset_defaults,
         ).pack(side=tk.RIGHT)
 
-        # Scrollable body so 720p and smaller windows never clip any setting
         sc_wrap = tk.Frame(self.page_settings, bg=BG_DARK)
         sc_wrap.pack(fill=tk.BOTH, expand=True)
         canvas = tk.Canvas(sc_wrap, bg=BG_DARK, highlightthickness=0, bd=0)
         sb = tk.Scrollbar(
             sc_wrap, orient=tk.VERTICAL, command=canvas.yview,
-            bg="#383838", troughcolor=BG_DARK, activebackground=ORANGE,
-            bd=0, highlightthickness=0, width=10, relief=tk.FLAT,
+            bg="#2B3140", troughcolor=BG_DARK, activebackground=ORANGE,
+            bd=0, highlightthickness=0, width=9, relief=tk.FLAT,
         )
         canvas.configure(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0))
@@ -586,153 +705,164 @@ class MediaPipeVRDesktopApp:
         def make_card(row: int, col: int, title: str, height: int) -> tk.Frame:
             p = RoundedPanelFrame(body, fill=SURFACE_CARD, parent_bg=BG_DARK, radius=22, pad_x=16, pad_y=12, height=height)
             p.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 6 if col == 0 else 0), pady=(0, 10))
-            tk.Label(p.inner, text=title, bg=SURFACE_CARD, fg=ORANGE, font=(UI_FONT, 11, "bold")).pack(anchor=tk.W, pady=(0, 6))
+            tk.Label(p.inner, text=title, bg=SURFACE_CARD, fg=ORANGE, font=(UI_FONT, 11, "bold")).pack(anchor=tk.W, pady=(0, 8))
             return p.inner
 
         # Card (0,0): Multi-Node Compute & Manual Phone IP
-        c1 = make_card(0, 0, "1. 多機算力切換與手動直連", 224)
-        tk.Label(c1, text="頭顯 HMD (S20 FE) 運算模式：", bg=SURFACE_CARD, fg=TEXT_LIGHT, font=(UI_FONT, 9, "bold")).pack(anchor=tk.W)
-        r_hmd = tk.Frame(c1, bg=SURFACE_CARD)
-        r_hmd.pack(fill=tk.X, pady=(2, 6))
+        c1 = make_card(0, 0, "1. 多機算力切換與手動直連", 228)
+        tk.Label(c1, text="頭顯 HMD (S20 FE) 運算模式", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8, "bold")).pack(anchor=tk.W, pady=(0, 2))
         self.hmd_compute_var = tk.StringVar(value=self.cfg.hmd_compute_mode)
-        for val, txt in (("phone_edge", "手機算（推薦 60fps 省頻寬）"), ("pc_offload", "電腦算（傳影像）")):
-            self._radio(r_hmd, txt, val, self.hmd_compute_var, self._on_hmd_compute_change).pack(side=tk.LEFT, padx=(0, 10))
+        SegmentedGlassControl(
+            c1, [("phone_edge", "手機算（推薦 60fps 省頻寬）"), ("pc_offload", "電腦算（傳影像）")],
+            self.hmd_compute_var, command=self._on_hmd_compute_change, height=30,
+        ).pack(fill=tk.X, pady=(0, 7))
 
-        tk.Label(c1, text="桌面基地台 Desk (A54) 運算模式：", bg=SURFACE_CARD, fg=TEXT_LIGHT, font=(UI_FONT, 9, "bold")).pack(anchor=tk.W)
-        r_desk = tk.Frame(c1, bg=SURFACE_CARD)
-        r_desk.pack(fill=tk.X, pady=(2, 8))
+        tk.Label(c1, text="桌面基地台 Desk (A54) 運算模式", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8, "bold")).pack(anchor=tk.W, pady=(0, 2))
         self.desk_compute_var = tk.StringVar(value=self.cfg.desk_compute_mode)
-        for val, txt in (("pc_offload", "電腦算（推薦低溫）"), ("phone_edge", "手機算（省頻寬）")):
-            self._radio(r_desk, txt, val, self.desk_compute_var, self._on_desk_compute_change).pack(side=tk.LEFT, padx=(0, 10))
+        SegmentedGlassControl(
+            c1, [("pc_offload", "電腦算（推薦低溫）"), ("phone_edge", "手機算（省頻寬）")],
+            self.desk_compute_var, command=self._on_desk_compute_change, height=30,
+        ).pack(fill=tk.X, pady=(0, 8))
 
-        tk.Label(c1, text="手動指定手機 IP（選填，電腦主動反向連往 :8770 免防火牆）：", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(anchor=tk.W)
+        tk.Label(c1, text="手動指定手機 IP（選填，電腦主動反向連往 :8770 免防火牆）", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(anchor=tk.W)
         m_row = tk.Frame(c1, bg=SURFACE_CARD)
-        m_row.pack(fill=tk.X, pady=(4, 0))
+        m_row.pack(fill=tk.X, pady=(3, 0))
         self.manual_ip_var = tk.StringVar(value=self.cfg.manual_phone_ips)
         tk.Entry(
             m_row, textvariable=self.manual_ip_var, bg=SURFACE_INSET, fg=TEXT_WHITE,
             insertbackground=ORANGE, relief=tk.FLAT, font=(MONO_FONT, 10),
-            highlightthickness=1, highlightbackground="#424242", highlightcolor=ORANGE,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=5)
+            highlightthickness=1, highlightbackground=CARD_BORDER, highlightcolor=ORANGE,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=4)
         PillButton(
-            m_row, text="主動直連", height=34, width=96, parent_bg=SURFACE_CARD,
+            m_row, text="主動直連", height=32, width=96, parent_bg=SURFACE_CARD,
             fill=ORANGE, hover_fill=ORANGE_HOVER, text_color=TEXT_WHITE, font_size=9, bold=True,
             command=self._cmd_connect_manual_ip,
         ).pack(side=tk.RIGHT)
 
         # Card (0,1): Anker C300, Flips & AG32C Boardless Calibration
-        c2 = make_card(0, 1, "2. 鏡頭設定與 AG32C 高低雙目空間校正", 224)
+        c2 = make_card(0, 1, "2. 鏡頭設定與 AG32C 高低雙目空間校正", 228)
         c300_row = tk.Frame(c2, bg=SURFACE_CARD)
-        c300_row.pack(fill=tk.X, pady=(0, 5))
+        c300_row.pack(fill=tk.X, pady=(0, 6))
         self.c300_enable_var = tk.BooleanVar(value=self.cfg.enable_pc_camera)
-        self._check(c300_row, "啟用 Anker C300  編號:", self.c300_enable_var, self._on_c300_toggle).pack(side=tk.LEFT)
+        GlassToggleSwitch(c300_row, "啟用 Anker C300", self.c300_enable_var, self._on_c300_toggle, compact=True).pack(side=tk.LEFT)
+        tk.Label(c300_row, text="編號", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT, padx=(10, 4))
         self.c300_idx_var = tk.IntVar(value=self.cfg.pc_camera_index)
-        tk.Spinbox(
-            c300_row, from_=0, to=6, width=4, textvariable=self.c300_idx_var, command=self._on_c300_toggle,
-            bg=SURFACE_INSET, fg=TEXT_WHITE, buttonbackground="#3A3A3A", insertbackground=ORANGE,
-            relief=tk.FLAT, highlightthickness=1, highlightbackground="#424242", highlightcolor=ORANGE,
-        ).pack(side=tk.LEFT, padx=6)
+        GlassStepper(c300_row, 0, 6, 1, self.c300_idx_var, fmt="{:.0f}", command=self._on_c300_toggle, width=74, height=24).pack(side=tk.LEFT)
         self.lbl_c300_status = tk.Label(c300_row, text="未開啟", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8))
         self.lbl_c300_status.pack(side=tk.RIGHT)
 
         fl_row = tk.Frame(c2, bg=SURFACE_CARD)
-        fl_row.pack(fill=tk.X, pady=(0, 6))
+        fl_row.pack(fill=tk.X, pady=(0, 7))
         self.flip_phone_h_var = tk.BooleanVar(value=self.cfg.flip_phone_h)
         self.flip_desk_h_var = tk.BooleanVar(value=self.cfg.flip_desk_h)
         self.flip_c300_h_var = tk.BooleanVar(value=self.cfg.flip_c300_h)
         self.swap_hands_var = tk.BooleanVar(value=self.cfg.swap_hands)
         for txt, var in (("頭顯反轉", self.flip_phone_h_var), ("A54反轉", self.flip_desk_h_var), ("C300反轉", self.flip_c300_h_var), ("換左右手", self.swap_hands_var)):
-            self._check(fl_row, txt, var, self._apply_ui_cfg, fg=ORANGE if "反轉" in txt else TEXT_LIGHT).pack(side=tk.LEFT, padx=(0, 6))
+            GlassToggleSwitch(
+                fl_row, txt, var, self._apply_ui_cfg,
+                fg=ORANGE_MUTED if "反轉" in txt else TEXT_LIGHT, compact=True,
+            ).pack(side=tk.LEFT, padx=(0, 8))
 
+        # Pack fixed-width height stepper on the right FIRST so segmented control never crowds it!
         cal_row = tk.Frame(c2, bg=SURFACE_CARD)
-        cal_row.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(cal_row, text="A54 擺於 AG32C:", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT)
-        self.desk_side_var = tk.StringVar(value=self.cfg.desk_phone_side)
-        self._radio(cal_row, "左側", "left", self.desk_side_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=3)
-        self._radio(cal_row, "右側", "right", self.desk_side_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=3)
-        tk.Label(cal_row, text="身高(m):", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT, padx=(8, 3))
+        cal_row.pack(fill=tk.X, pady=(0, 7))
         self.height_var = tk.DoubleVar(value=float(self.cfg.player_height_meters))
-        tk.Spinbox(
-            cal_row, from_=1.40, to=2.10, increment=0.02, width=5, textvariable=self.height_var, command=self._apply_ui_cfg,
-            bg=SURFACE_INSET, fg=TEXT_WHITE, buttonbackground="#3A3A3A", insertbackground=ORANGE,
-            relief=tk.FLAT, highlightthickness=1, highlightbackground="#424242", highlightcolor=ORANGE,
-        ).pack(side=tk.LEFT)
+        GlassStepper(cal_row, 1.40, 2.10, 0.02, self.height_var, fmt="{:.2f}", command=self._apply_ui_cfg, width=88, height=26).pack(side=tk.RIGHT)
+        tk.Label(cal_row, text="身高(m)", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.RIGHT, padx=(10, 5))
+        tk.Label(cal_row, text="A54 擺於 AG32C", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT, padx=(0, 6))
+        self.desk_side_var = tk.StringVar(value=self.cfg.desk_phone_side)
+        SegmentedGlassControl(
+            cal_row, [("left", "左側"), ("right", "右側")],
+            self.desk_side_var, command=self._apply_ui_cfg, height=26, font_size=8,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         cal_btns = tk.Frame(c2, bg=SURFACE_CARD)
-        cal_btns.pack(fill=tk.X, pady=(4, 4))
+        cal_btns.pack(fill=tk.X, pady=(2, 4))
         PillButton(
-            cal_btns, text="10 秒自動空間校正（手機語音＋震動）", height=36, width=260, parent_bg=SURFACE_CARD,
+            cal_btns, text="10 秒自動空間校正（手機語音＋震動）", height=35, width=260, parent_bg=SURFACE_CARD,
             fill=ORANGE, hover_fill=ORANGE_HOVER, text_color=TEXT_WHITE, font_size=9, bold=True,
             command=self._cmd_start_calibration,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
         PillButton(
-            cal_btns, text="清除校正", height=36, width=88, parent_bg=SURFACE_CARD,
-            fill=BLACK_PILL, hover_fill=BLACK_PILL_HOVER, text_color=ORANGE, font_size=9, bold=True,
-            command=self._cmd_clear_calibration,
+            cal_btns, text="清除校正", height=35, width=88, parent_bg=SURFACE_CARD,
+            fill=BLACK_PILL, hover_fill=BLACK_PILL_HOVER, text_color=ORANGE, border_color=CARD_BORDER,
+            font_size=9, bold=True, command=self._cmd_clear_calibration,
         ).pack(side=tk.RIGHT)
         self.lbl_calib_info = tk.Label(c2, text=self._calib_status_text, bg=SURFACE_CARD, fg=TEXT_MUTED, font=(MONO_FONT, 8), anchor=tk.W, justify=tk.LEFT)
         self.lbl_calib_info.pack(fill=tk.X)
 
-        # Card (1,0): FBT & Trinus FreePIE IO (with 60Hz keepalive heartbeat!)
-        c3 = make_card(1, 0, "3. 全身追蹤 FBT 與 Trinus FreePIE IO", 398)
-        tk.Label(c3, text="虛擬 Vive Tracker 點數：", bg=SURFACE_CARD, fg=TEXT_LIGHT, font=(UI_FONT, 9, "bold")).pack(anchor=tk.W)
-        f_row = tk.Frame(c3, bg=SURFACE_CARD)
-        f_row.pack(fill=tk.X, pady=(2, 8))
+        # Card (1,0): FBT & Trinus FreePIE IO
+        c3 = make_card(1, 0, "3. 全身追蹤 FBT 與 Trinus FreePIE IO", 422)
+        tk.Label(c3, text="虛擬 Vive Tracker 點數", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8, "bold")).pack(anchor=tk.W, pady=(0, 3))
         self.fbt_var = tk.StringVar(value=self.cfg.fbt_mode)
-        for val, txt in (("off", "關閉"), ("3_point", "3點(腰+腳)"), ("5_point", "5點(+肘)"), ("7_point", "7點(+膝)")):
-            self._radio(f_row, txt, val, self.fbt_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=(0, 6))
+        SegmentedGlassControl(
+            c3, [("off", "關閉"), ("3_point", "3點 (腰+腳)"), ("5_point", "5點 (+肘)"), ("7_point", "7點 (+膝)")],
+            self.fbt_var, command=self._apply_ui_cfg, height=30,
+        ).pack(fill=tk.X, pady=(0, 10))
 
         self.trinus_6dof_var = tk.BooleanVar(value=self.cfg.enable_trinus_head_6dof)
-        self._check(c3, "輸出頭部 6DoF 至 Trinus FreePIE IO（60Hz 保活不掉定位）", self.trinus_6dof_var, self._apply_ui_cfg).pack(anchor=tk.W, pady=(2, 4))
+        GlassToggleSwitch(
+            c3, "輸出頭部 6DoF 至 Trinus FreePIE IO（60Hz 保活不掉定位）",
+            self.trinus_6dof_var, self._apply_ui_cfg,
+        ).pack(anchor=tk.W, pady=(0, 9))
 
         fp1 = tk.Frame(c3, bg=SURFACE_CARD)
-        fp1.pack(fill=tk.X, pady=(0, 4))
-        tk.Label(fp1, text="槽位:", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT)
+        fp1.pack(fill=tk.X, pady=(0, 7))
+        tk.Label(fp1, text="槽位", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT, padx=(0, 6))
         self.freepie_slot_var = tk.StringVar(value=self.cfg.trinus_freepie_slot)
-        for val, txt in (("both", "0+1同時"), ("slot0", "Slot0"), ("slot1", "Slot1")):
-            self._radio(fp1, txt, val, self.freepie_slot_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=3)
+        SegmentedGlassControl(
+            fp1, [("both", "0+1同時"), ("slot0", "Slot 0"), ("slot1", "Slot 1")],
+            self.freepie_slot_var, command=self._apply_ui_cfg, height=26,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         fp2 = tk.Frame(c3, bg=SURFACE_CARD)
-        fp2.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(fp2, text="倍率:", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT)
-        self.freepie_scale_var = tk.DoubleVar(value=float(self.cfg.trinus_pos_scale))
-        for val, txt in ((1.0, "1x(公尺)"), (10.0, "10x"), (100.0, "100x(公分)")):
-            self._radio(fp2, txt, val, self.freepie_scale_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=3)
+        fp2.pack(fill=tk.X, pady=(0, 9))
         self.freepie_invz_var = tk.BooleanVar(value=self.cfg.trinus_invert_z)
-        self._check(fp2, "反轉Z", self.freepie_invz_var, self._apply_ui_cfg).pack(side=tk.RIGHT)
+        GlassToggleSwitch(fp2, "反轉 Z", self.freepie_invz_var, self._apply_ui_cfg, compact=True).pack(side=tk.RIGHT, padx=(10, 0))
+        tk.Label(fp2, text="倍率", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8)).pack(side=tk.LEFT, padx=(0, 6))
+        self.freepie_scale_var = tk.DoubleVar(value=float(self.cfg.trinus_pos_scale))
+        SegmentedGlassControl(
+            fp2, [(1.0, "1x (公尺)"), (10.0, "10x"), (100.0, "100x (公分)")],
+            self.freepie_scale_var, command=self._apply_ui_cfg, height=26,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        self.lbl_freepie_xyz = tk.Label(c3, text="FPGeneric: X+0.00 Y+0.00 Z+0.00", bg=SURFACE_INSET, fg=ORANGE, padx=8, pady=6, font=(MONO_FONT, 9), anchor=tk.W)
+        self.lbl_freepie_xyz = tk.Label(c3, text="FPGeneric: X+0.00 Y+0.00 Z+0.00", bg=SURFACE_INSET, fg=ORANGE, padx=10, pady=6, font=(MONO_FONT, 9, "bold"), anchor=tk.W)
         self.lbl_freepie_xyz.pack(fill=tk.X, pady=(0, 12))
 
-        # Hand source & hybrid handoff toggles
-        tk.Label(c3, text="手部追蹤來源與視野外接管：", bg=SURFACE_CARD, fg=TEXT_LIGHT, font=(UI_FONT, 9, "bold")).pack(anchor=tk.W)
-        hs_row = tk.Frame(c3, bg=SURFACE_CARD)
-        hs_row.pack(fill=tk.X, pady=(2, 6))
+        tk.Label(c3, text="手部追蹤來源與視野外接管", bg=SURFACE_CARD, fg=TEXT_MUTED, font=(UI_FONT, 8, "bold")).pack(anchor=tk.W, pady=(0, 3))
         self.hand_src_var = tk.StringVar(value=self.cfg.hand_source)
-        for val, txt in (("auto", "自動混合"), ("hmd_phone", "強制頭顯"), ("external_cameras", "強制外部")):
-            self._radio(hs_row, txt, val, self.hand_src_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=(0, 8))
+        SegmentedGlassControl(
+            c3, [("auto", "自動混合"), ("hmd_phone", "強制頭顯"), ("external_cameras", "強制外部")],
+            self.hand_src_var, command=self._apply_ui_cfg, height=28,
+        ).pack(fill=tk.X, pady=(0, 9))
 
         self.handoff_var = tk.BooleanVar(value=self.cfg.enable_out_of_fov_handoff)
-        self._check(c3, "手離開頭顯視野時，由 C300＋A54 雙目手臂平滑接管（防掉手）", self.handoff_var, self._apply_ui_cfg, fg=ORANGE).pack(anchor=tk.W, pady=(0, 3))
+        GlassToggleSwitch(
+            c3, "手離開頭顯視野時，由 C300＋A54 雙目手臂平滑接管",
+            self.handoff_var, self._apply_ui_cfg, fg=ORANGE_MUTED, compact=True,
+        ).pack(anchor=tk.W, pady=(0, 6))
         self.gest_recenter_var = tk.BooleanVar(value=self.cfg.enable_gesture_recenter)
-        self._check(c3, "雙手【無名指＋小指捏合 2.5 秒】自動盲歸零（頭顯震動）", self.gest_recenter_var, self._apply_ui_cfg).pack(anchor=tk.W)
+        GlassToggleSwitch(
+            c3, "雙手【無名指＋小指捏合 2.5 秒】自動盲歸零（頭顯震動）",
+            self.gest_recenter_var, self._apply_ui_cfg, compact=True,
+        ).pack(anchor=tk.W)
 
-        # Card (1,1): Gesture Pinch Buttons & Smoothing Sliders
-        c4 = make_card(1, 1, "4. 手勢按鍵（中指防誤觸）與 1€ 防抖濾波", 398)
-        p_row = tk.Frame(c4, bg=SURFACE_CARD)
-        p_row.pack(fill=tk.X, pady=(0, 3))
+        # Card (1,1): Gesture Pinch Buttons & Precision Orange-Fill Glass Sliders
+        c4 = make_card(1, 1, "4. 手勢按鍵（中指防誤觸）與 1€ 防抖濾波", 422)
         self.click_finger_var = tk.StringVar(value=self.cfg.click_pinch_finger)
-        for val, txt in (("middle", "中指＋拇指（推薦防誤觸）"), ("index", "食指＋拇指 (VP)")):
-            self._radio(p_row, txt, val, self.click_finger_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=(0, 8))
+        SegmentedGlassControl(
+            c4, [("middle", "中指＋拇指（推薦防誤觸）"), ("index", "食指＋拇指 (VP)")],
+            self.click_finger_var, command=self._apply_ui_cfg, height=28,
+        ).pack(fill=tk.X, pady=(0, 7))
 
         cb_row = tk.Frame(c4, bg=SURFACE_CARD)
-        cb_row.pack(fill=tk.X, pady=(0, 4))
+        cb_row.pack(fill=tk.X, pady=(0, 5))
         self.pinch_btns_var = tk.BooleanVar(value=self.cfg.pinch_buttons_in_skeletal)
         self.legacy_var = tk.BooleanVar(value=self.cfg.legacy_controller_emulation)
         self.show_ctrl_var = tk.BooleanVar(value=self.cfg.show_controller_model)
-        self._check(cb_row, "骨架捏合按鍵", self.pinch_btns_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=(0, 6))
-        self._check(cb_row, "舊遊戲Grip", self.legacy_var, self._apply_ui_cfg).pack(side=tk.LEFT, padx=(0, 6))
-        self._check(cb_row, "顯示手把3D外殼(除錯)", self.show_ctrl_var, self._apply_ui_cfg, fg=TEXT_MUTED).pack(side=tk.LEFT)
+        GlassToggleSwitch(cb_row, "骨架捏合按鍵", self.pinch_btns_var, self._apply_ui_cfg, compact=True).pack(side=tk.LEFT, padx=(0, 8))
+        GlassToggleSwitch(cb_row, "舊遊戲Grip", self.legacy_var, self._apply_ui_cfg, compact=True).pack(side=tk.LEFT, padx=(0, 8))
+        GlassToggleSwitch(cb_row, "手把外殼", self.show_ctrl_var, self._apply_ui_cfg, fg=TEXT_MUTED, compact=True).pack(side=tk.LEFT)
 
         self.sliders: Dict[str, tk.DoubleVar] = {}
         slider_specs = [
@@ -748,35 +878,15 @@ class MediaPipeVRDesktopApp:
             var = tk.DoubleVar(value=float(getattr(self.cfg, attr)))
             self.sliders[attr] = var
             row = tk.Frame(c4, bg=SURFACE_CARD)
-            row.pack(fill=tk.X, pady=(2, 0))
+            row.pack(fill=tk.X, pady=(1, 0))
             tk.Label(row, text=label, bg=SURFACE_CARD, fg=TEXT_LIGHT, font=(UI_FONT, 8)).pack(side=tk.LEFT)
             val_lbl = tk.Label(row, text=f"{var.get():.2f}", bg=SURFACE_CARD, fg=ORANGE, font=(MONO_FONT, 8, "bold"))
             val_lbl.pack(side=tk.RIGHT)
-            tk.Scale(
-                c4, from_=mn, to=mx, resolution=res, orient=tk.HORIZONTAL, variable=var,
-                showvalue=False, bg="#5A5A5A", fg=TEXT_WHITE, troughcolor=SURFACE_INSET,
-                activebackground=ORANGE, highlightthickness=0, bd=0, sliderrelief=tk.FLAT,
-                width=9, sliderlength=22,
-                command=lambda v, l=val_lbl: (l.config(text=f"{float(v):.2f}"), self._apply_ui_cfg()),
-            ).pack(fill=tk.X, pady=(0, 2))
-
-    def _radio(self, parent: tk.Widget, text: str, value, var, cmd) -> tk.Radiobutton:
-        return tk.Radiobutton(
-            parent, text=text, value=value, variable=var,
-            bg=SURFACE_CARD, fg=TEXT_LIGHT, selectcolor=SURFACE_INSET,
-            activebackground=SURFACE_CARD, activeforeground=ORANGE,
-            bd=0, highlightthickness=0, relief=tk.FLAT,
-            font=(UI_FONT, 8), command=cmd,
-        )
-
-    def _check(self, parent: tk.Widget, text: str, var, cmd, fg: str = TEXT_LIGHT) -> tk.Checkbutton:
-        return tk.Checkbutton(
-            parent, text=text, variable=var,
-            bg=SURFACE_CARD, fg=fg, selectcolor=SURFACE_INSET,
-            activebackground=SURFACE_CARD, activeforeground=ORANGE,
-            bd=0, highlightthickness=0, relief=tk.FLAT,
-            font=(UI_FONT, 8), command=cmd,
-        )
+            var.trace_add("write", lambda *_a, v=var, l=val_lbl: l.config(text=f"{float(v.get()):.2f}"))
+            GlassSlider(
+                c4, from_=mn, to=mx, resolution=res, variable=var,
+                on_change=lambda _v: self._apply_ui_cfg(), height=17,
+            ).pack(fill=tk.X, pady=(0, 1))
 
     # -------------------- Commands --------------------
 
@@ -846,7 +956,7 @@ class MediaPipeVRDesktopApp:
             tone="done",
             tts="手機語音與頭顯震動回饋連線正常",
             vibrate_pattern=[0, 100, 70, 150],
-            flash_color="#FF8A3D",
+            flash_color="#FF8636",
             target="all",
         )
         if n == 0:
@@ -1128,7 +1238,7 @@ class MediaPipeVRDesktopApp:
             raw = pack_shared_vr_packet(seq, left_h, right_h, trackers, head_6dof, hands_head_rel, cfg)
             self.bridge.write_packet(raw)
 
-            # Continuous 60Hz FreePIE IO heartbeat + ±2.5m safe range clamp (prevents Trinus timeout / out-of-range!)
+            # Continuous 60Hz FreePIE IO heartbeat + ±2.5m safe range clamp
             if cfg.enable_trinus_head_6dof:
                 if body_tracked:
                     with self._state_lock:
@@ -1219,42 +1329,50 @@ class MediaPipeVRDesktopApp:
         hmd_node = next((n for n in nodes if n.mount == "headset" and n.connected), None)
         desk_node = next((n for n in nodes if n.mount == "desk" and n.connected), None)
 
-        # Update Dashboard & Settings widgets
         self.lbl_dash_ver.config(text=f"{DISPLAY_VERSION}  |  {fps} Hz")
         self.lbl_c300_status.config(text=self.vision_hub.c300_status)
         self.lbl_freepie_xyz.config(text=f"FPGeneric: X{fx:+.2f} Y{fy:+.2f} Z{fz:+.2f}")
         self.lbl_calib_info.config(text=self._calib_status_text, fg=ORANGE if self._calib_active else TEXT_MUTED)
         self.lbl_dash_calib.config(text=f"空間校正：{self._calib_status_text}", fg=ORANGE if self._calib_active else TEXT_MUTED)
 
-        # KPI Cards
+        # KPI Cards + glowing dots
         if st.connected:
+            self._set_kpi_dot("steamvr", GREEN)
             self.kpi_steamvr_val.config(text="已連線 90Hz", fg=GREEN)
             self.kpi_steamvr_sub.config(text=f"{st.driver_version_str} · 已送 {st.packets_applied} 幀")
         else:
+            self._set_kpi_dot("steamvr", AMBER)
             self.kpi_steamvr_val.config(text="等待載入", fg=AMBER)
             self.kpi_steamvr_sub.config(text="請開啟 SteamVR 或按安裝驅動")
 
         if hmd_node:
+            self._set_kpi_dot("hmd", GREEN)
             self.kpi_hmd_val.config(text=f"{hmd_node.fps} FPS · {hmd_node.rtt_ms:.0f}ms", fg=GREEN)
             self.kpi_hmd_sub.config(text=f"{hmd_node.node_id} ({'手機算' if hmd_node.compute_mode == 'phone_edge' else '電腦算'})")
         else:
+            self._set_kpi_dot("hmd", TEXT_DIM)
             self.kpi_hmd_val.config(text="等待連線", fg=TEXT_MUTED)
             self.kpi_hmd_sub.config(text="自動掃描 :8770 中")
 
         if desk_node:
+            self._set_kpi_dot("desk", GREEN)
             self.kpi_desk_val.config(text=f"{desk_node.fps} FPS · {desk_node.rtt_ms:.0f}ms", fg=GREEN)
             self.kpi_desk_sub.config(text=f"{desk_node.node_id} ({'電腦算' if desk_node.compute_mode == 'pc_offload' else '手機算'})")
         else:
+            self._set_kpi_dot("desk", TEXT_DIM)
             self.kpi_desk_val.config(text="等待連線", fg=TEXT_MUTED)
             self.kpi_desk_sub.config(text="A54 熱點閘道自動偵測")
 
         if stereo_fbt:
+            self._set_kpi_dot("fbt", GREEN)
             self.kpi_fbt_val.config(text="雙目立體 FBT", fg=GREEN)
             self.kpi_fbt_sub.config(text=f"C300 {self.vision_hub.c300_fps}fps + A54 雙視角")
         elif body_tracked:
+            self._set_kpi_dot("fbt", SKY)
             self.kpi_fbt_val.config(text="單目全身", fg=SKY)
             self.kpi_fbt_sub.config(text=self.vision_hub.c300_status)
         else:
+            self._set_kpi_dot("fbt", TEXT_DIM)
             self.kpi_fbt_val.config(text="未偵測", fg=TEXT_MUTED)
             self.kpi_fbt_sub.config(text=self.vision_hub.c300_status)
 
@@ -1282,33 +1400,41 @@ class MediaPipeVRDesktopApp:
         self.nodes_box.insert("1.0", "\n".join(node_lines))
         self.nodes_box.config(state=tk.DISABLED)
 
-        # Pinch HUD
+        # Pinch HUD + Live Proximity Meter Bars
         use_mid = self.cfg.click_pinch_finger != "index"
         clabel = "中指按鍵" if use_mid else "食指按鍵"
         rec_hint = f"  [盲歸零 {int(rec_prog*100)}%]" if rec_prog > 0.05 else ""
+        trig_mm = max(10.0, self.cfg.pinch_activate_mm)
 
-        def fmt_hand(name: str, h: Optional[SolvedHand]) -> Tuple[str, str]:
+        def fmt_hand(name: str, h: Optional[SolvedHand]) -> Tuple[str, str, float, bool]:
             if not h or not h.tracked:
-                return f"{name}：未偵測{rec_hint}", TEXT_MUTED
+                return f"{name}：未偵測{rec_hint}", TEXT_MUTED, 0.0, False
             if h.source_tag == "外置接管":
-                return f"{name}[外置雙目接管] | 手已離開頭顯視野，C300+A54 平滑維持手臂位置", PURPLE
+                return f"{name}[外置雙目接管] | 手已離開頭顯視野，C300+A54 平滑維持手臂位置", PURPLE, 0.35, False
             mm = h.pinch.middle_mm if use_mid else h.pinch.index_mm
+            prox = max(0.0, min(1.0, (95.0 - mm) / max(10.0, 95.0 - trig_mm)))
             trig = " [按下!]" if h.pinch.click_pressed else ""
             a = " [A]" if h.pinch.button_a else ""
             b = " [B]" if h.pinch.button_b else ""
             jx, jy = h.pinch.joystick_xy
             joy = f" 搖桿({jx:+.1f},{jy:+.1f})" if abs(jx) + abs(jy) > 0.05 else ""
-            return f"{name}[{h.source_tag}·{h.active_cameras}鏡] | {clabel}: {mm:4.0f}mm{trig}{a}{b}{joy}{rec_hint}", (
-                AMBER if h.pinch.click_pressed else (ORANGE if name == "左手" else SKY)
-            )
+            txt = f"{name}[{h.source_tag}·{h.active_cameras}鏡] | {clabel}: {mm:4.0f}mm{trig}{a}{b}{joy}{rec_hint}"
+            col = GREEN if h.pinch.click_pressed else (ORANGE if name == "左手" else SKY)
+            return txt, col, prox, bool(h.pinch.click_pressed)
 
-        lt, lc = fmt_hand("左手", lh)
-        rt, rc = fmt_hand("右手", rh)
+        lt, lc, lr, ltrig = fmt_hand("左手", lh)
+        rt, rc, rr, rtrig = fmt_hand("右手", rh)
         self.lbl_left_pinch.config(text=lt, fg=lc)
+        self.bar_left_pinch.set_level(lr, triggered=ltrig)
         self.lbl_right_pinch.config(text=rt, fg=rc)
+        self.bar_right_pinch.set_level(rr, triggered=rtrig)
 
         if self._current_page == "views":
             self._render_views_viewport(obs, body33, body_tracked, stereo_fbt, lh, rh, hmd_node, desk_node, st)
+
+        # Keep real-time Liquid Glass drawer backdrop fresh while open!
+        if self._sidebar_open and self._sidebar_anim_id is None:
+            self._refresh_sidebar_glass(force=False)
 
         self.root.after(40, self._ui_tick)
 
@@ -1333,6 +1459,7 @@ class MediaPipeVRDesktopApp:
         empty_title = ""
         empty_sub = ""
         hud_line = ""
+        hud_dot = TEXT_MUTED
         show_cta = False
         cta_text = ""
 
@@ -1341,42 +1468,48 @@ class MediaPipeVRDesktopApp:
             rgb = c300_rgb
             overlay_obs = obs.get("c300_wide")
             if rgb is not None:
-                hud_line = f"● 電腦視角 · {self.vision_hub.c300_status} · {'雙目立體 FBT' if stereo_fbt else ('全身追蹤中' if body_tracked else '等待入鏡')}"
+                hud_line = f"電腦視角 · {self.vision_hub.c300_status} · {'雙目立體 FBT' if stereo_fbt else ('全身追蹤中' if body_tracked else '等待入鏡')}"
+                hud_dot = GREEN
             else:
                 empty_title = "電腦視角（Anker PowerConf C300）"
                 empty_sub = "攝影機尚未開啟，點擊下方按鈕立即啟用 60fps 全身鏡頭" if not self.cfg.enable_pc_camera else f"狀態：{self.vision_hub.c300_status}"
                 show_cta = not self.cfg.enable_pc_camera
                 cta_text = "啟用電腦 C300 鏡頭"
-                hud_line = f"○ 電腦視角 · {self.vision_hub.c300_status}"
+                hud_line = f"電腦視角 · {self.vision_hub.c300_status}"
+                hud_dot = AMBER if self.cfg.enable_pc_camera else TEXT_MUTED
 
         elif view == "phone_main":
             rgb, _ = self.phone_hub.get_rgb_by_role("phone_main")
             overlay_obs = obs.get("phone_main")
             if rgb is not None:
-                hud_line = f"● 手機主鏡 · {hmd_node.node_id if hmd_node else 'HMD'} · {hmd_node.fps if hmd_node else 0} FPS"
+                hud_line = f"手機主鏡 · {hmd_node.node_id if hmd_node else 'HMD'} · {hmd_node.fps if hmd_node else 0} FPS"
+                hud_dot = GREEN
             elif overlay_obs is not None:
-                hud_line = f"● 手機主鏡（手機端算 2D 骨架）· {overlay_obs.fps} FPS"
+                hud_line = f"手機主鏡（手機端算 2D 骨架）· {overlay_obs.fps} FPS"
+                hud_dot = GREEN
             else:
                 empty_title = "手機主鏡（1.0x）"
                 if hmd_node:
                     empty_sub = f"目前 {hmd_node.node_id} 使用「{hmd_node.lens_desc}」\n若要監看 1.0x 主鏡，可在手機 App 切換「僅 1.0x 主鏡頭」或「雙後鏡同開」"
                 else:
                     empty_sub = "等待頭顯手機（S20 FE）自動連線至 :8770..."
-                hud_line = "○ 手機主鏡 · 待命"
+                hud_line = "手機主鏡 · 待命"
 
         elif view == "phone_uw":
             rgb, _ = self.phone_hub.get_rgb_by_role("phone_ultrawide")
             overlay_obs = obs.get("phone_ultrawide")
             if rgb is not None:
-                hud_line = f"● 手機廣角 0.5x · {hmd_node.node_id if hmd_node else 'HMD'} · {hmd_node.fps if hmd_node else 0} FPS（電腦算）"
+                hud_line = f"手機廣角 0.5x · {hmd_node.node_id if hmd_node else 'HMD'} · {hmd_node.fps if hmd_node else 0} FPS（電腦算）"
+                hud_dot = GREEN
             elif overlay_obs is not None:
-                hud_line = f"● 手機廣角 0.5x（手機端算 60fps 2D 手骨）· {hmd_node.fps if hmd_node else overlay_obs.fps} FPS · {hmd_node.rtt_ms if hmd_node else 0:.0f}ms"
+                hud_line = f"手機廣角 0.5x（手機端算 60fps 2D 手骨）· {hmd_node.fps if hmd_node else overlay_obs.fps} FPS · {hmd_node.rtt_ms if hmd_node else 0:.0f}ms"
+                hud_dot = GREEN
             else:
                 empty_title = "手機廣角（S20 FE 0.5x 123° 超廣角）"
                 empty_sub = "請在 S20 FE 開啟 App 並點「啟動：頭顯手追節點」，電腦將自動免防火牆直連"
                 show_cta = True
                 cta_text = "查看儀錶板連線狀態"
-                hud_line = "○ 手機廣角 · 等待 S20 FE 連線"
+                hud_line = "手機廣角 · 等待 S20 FE 連線"
 
         elif view == "third_person":
             desk_rgb, _ = self.phone_hub.get_rgb_by_role("desk_phone")
@@ -1384,13 +1517,24 @@ class MediaPipeVRDesktopApp:
             if desk_rgb is not None and not self._third_person_prefer_3d:
                 rgb = desk_rgb
                 overlay_obs = desk_obs
-                hud_line = f"● 固定第三人稱（A54 桌面實景）· {desk_node.fps if desk_node else 30} FPS · {'雙目立體 FBT' if stereo_fbt else '全身追蹤'}"
+                hud_line = f"固定第三人稱（A54 桌面實景）· {desk_node.fps if desk_node else 30} FPS · {'雙目立體 FBT' if stereo_fbt else '全身追蹤'}"
+                hud_dot = GREEN
                 show_cta = True
                 cta_text = "切換為 3D 骨架舞台"
             else:
-                # Render crisp Fixed 3rd-Person 3D Stage (shows C300 + A54 + 33-point 3D body + hands!)
-                l_pos = lh.base_pos if (lh and lh.tracked) else None
-                r_pos = rh.base_pos if (rh and rh.tracked) else None
+                eye_y = max(1.15, float(self.cfg.player_height_meters) - 0.14)
+
+                def _to_stage_hand(h_obj: Optional[SolvedHand]) -> Optional[Tuple[float, float, float]]:
+                    if not h_obj or not h_obj.tracked:
+                        return None
+                    hx, hy, hz = h_obj.base_pos
+                    # Egocentric/simulator hands are HMD-relative (hy near -0.25..+0.25); lift to world eye height
+                    if self.cfg.simulator_mode or h_obj.source_tag in ("頭顯", "模擬") or hy < 0.45:
+                        return (hx, max(0.2, hy + eye_y), hz)
+                    return (hx, hy, hz)
+
+                l_pos = _to_stage_hand(lh)
+                r_pos = _to_stage_hand(rh)
                 stage = render_third_person_3d_stage(
                     w, h, body33, body_tracked, l_pos, r_pos,
                     self.cfg.c300_pos, self.cfg.desk_pos, stereo_fbt,
@@ -1402,24 +1546,22 @@ class MediaPipeVRDesktopApp:
                     clipped, w, h,
                     center_title="",
                     center_sub="",
-                    hud_text=f"● 固定第三人稱 (3D 舞台) · {mode_tag} · SteamVR {'已連線' if drv_st.connected else '未載入'}",
+                    hud_text=f"固定第三人稱 (3D 舞台) · {mode_tag} · SteamVR {'已連線' if drv_st.connected else '未載入'}",
+                    hud_dot=GREEN if (body_tracked or self.cfg.simulator_mode) else ORANGE,
                     show_cta=(desk_rgb is not None),
                     cta_text="切換為 A54 實景鏡頭",
                     top_text=top_legend,
                 )
                 return
 
-        # Build base image (live camera or dark stage placeholder)
         if rgb is not None:
             src = Image.fromarray(rgb)
-            # Aspect-preserving cover-fit inside rounded viewport for edge-to-edge sleek look
             sw, sh = src.size
             scale = max(w / max(1, sw), h / max(1, sh))
             nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
             resized = src.resize((nw, nh), Image.Resampling.BILINEAR)
             ox, oy = (nw - w) // 2, (nh - h) // 2
             canvas_img = resized.crop((ox, oy, ox + w, oy + h))
-            # Transform normalized (u, v) to cropped viewport coordinates
             def map_uv(u: float, v: float) -> Tuple[float, float]:
                 return (u * nw - ox, v * nh - oy)
         else:
@@ -1427,7 +1569,6 @@ class MediaPipeVRDesktopApp:
             def map_uv(u: float, v: float) -> Tuple[float, float]:
                 return (u * w, v * h)
 
-        # Draw skeleton overlays cleanly onto viewport
         if overlay_obs is not None:
             draw = ImageDraw.Draw(canvas_img)
             if overlay_obs.pose_2d and len(overlay_obs.pose_2d) == 33:
@@ -1456,7 +1597,7 @@ class MediaPipeVRDesktopApp:
                     draw.ellipse((x - r_px, y - r_px, x + r_px, y + r_px), fill=dot_c)
 
         clipped = self._mask_cache.apply(canvas_img, radius=30, bg_hex=BG_DARK)
-        self._commit_viewport_image(clipped, w, h, empty_title, empty_sub, hud_line, show_cta, cta_text)
+        self._commit_viewport_image(clipped, w, h, empty_title, empty_sub, hud_line, hud_dot, show_cta, cta_text)
 
     def _commit_viewport_image(
         self,
@@ -1466,43 +1607,48 @@ class MediaPipeVRDesktopApp:
         center_title: str,
         center_sub: str,
         hud_text: str,
+        hud_dot: str,
         show_cta: bool,
         cta_text: str,
         top_text: str = "",
     ) -> None:
-        self._preview_photo = ImageTk.PhotoImage(clipped)
+        # Position HUD text items first so we can measure exact bbox for frosted Liquid Glass pill backgrounds
+        self.viewport_canvas.coords(self._vp_top_txt_id, 36, 26)
+        self.viewport_canvas.itemconfigure(self._vp_top_txt_id, text=top_text)
+        tbbox = self.viewport_canvas.bbox(self._vp_top_txt_id)
+
+        self.viewport_canvas.coords(self._vp_hud_txt_id, 46, h - 26)
+        self.viewport_canvas.itemconfigure(self._vp_hud_txt_id, text=hud_text)
+        bbox = self.viewport_canvas.bbox(self._vp_hud_txt_id)
+
+        # Stamp true translucent frosted Liquid Glass HUD pills directly onto the viewport frame
+        framed = clipped
+        if tbbox and top_text:
+            framed = stamp_frosted_hud_pill(framed, (tbbox[0] - 14, tbbox[1] - 6, tbbox[2] + 14, tbbox[3] + 6))
+        if bbox and hud_text:
+            framed = stamp_frosted_hud_pill(framed, (bbox[0] - 24, bbox[1] - 6, bbox[2] + 14, bbox[3] + 6), dot_color=hud_dot)
+
+        # Save clean copy for real-time Liquid Glass sidebar refraction!
+        self._last_viewport_img = framed
+
+        self._preview_photo = ImageTk.PhotoImage(framed)
         self.viewport_canvas.itemconfigure(self._vp_img_id, image=self._preview_photo)
         self.viewport_canvas.coords(self._vp_center_title_id, w * 0.5, h * 0.36)
         self.viewport_canvas.itemconfigure(self._vp_center_title_id, text=center_title)
         self.viewport_canvas.coords(self._vp_center_sub_id, w * 0.5, h * 0.36 + 38)
         self.viewport_canvas.itemconfigure(self._vp_center_sub_id, text=center_sub)
 
-        # Optional top-left legend HUD (3D stage)
-        self.viewport_canvas.coords(self._vp_top_txt_id, 28, 22)
-        self.viewport_canvas.itemconfigure(self._vp_top_txt_id, text=top_text)
-        tbbox = self.viewport_canvas.bbox(self._vp_top_txt_id)
-        if tbbox and top_text:
-            self.viewport_canvas.coords(self._vp_top_bg_id, tbbox[0] - 10, tbbox[1] - 5, tbbox[2] + 10, tbbox[3] + 5)
-            self.viewport_canvas.tag_raise(self._vp_top_txt_id, self._vp_top_bg_id)
-        else:
-            self.viewport_canvas.coords(self._vp_top_bg_id, 0, 0, 0, 0)
-
-        # Subtle bottom-left status HUD (padded cleanly away from the 30px rounded corner)
-        self.viewport_canvas.coords(self._vp_hud_txt_id, 28, h - 22)
-        self.viewport_canvas.itemconfigure(self._vp_hud_txt_id, text=hud_text)
-        bbox = self.viewport_canvas.bbox(self._vp_hud_txt_id)
-        if bbox and hud_text:
-            self.viewport_canvas.coords(self._vp_hud_bg_id, bbox[0] - 10, bbox[1] - 5, bbox[2] + 10, bbox[3] + 5)
-            self.viewport_canvas.tag_raise(self._vp_hud_txt_id, self._vp_hud_bg_id)
-        else:
-            self.viewport_canvas.coords(self._vp_hud_bg_id, 0, 0, 0, 0)
+        self.viewport_canvas.tag_raise(self._vp_top_txt_id)
+        self.viewport_canvas.tag_raise(self._vp_hud_txt_id)
+        self.viewport_canvas.tag_raise(self._vp_center_title_id)
+        self.viewport_canvas.tag_raise(self._vp_center_sub_id)
 
         if show_cta and cta_text:
             self.vp_action_btn.set_text(cta_text)
             if self._current_view == "third_person":
-                self.vp_action_btn.place(x=w - 214, y=h - 58)
+                self.vp_action_btn.place(x=w - 224, y=h - 58)
             else:
-                self.vp_action_btn.place(x=int(w * 0.5 - 95), y=int(h * 0.36 + 76))
+                self.vp_action_btn.place(x=int(w * 0.5 - 102), y=int(h * 0.36 + 76))
             tk.Misc.lift(self.vp_action_btn)
         else:
             self.vp_action_btn.place_forget()
