@@ -108,6 +108,7 @@ class _PhoneNode:
     conn: Optional[socket.socket] = None
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     latest_rgb: Optional[np.ndarray] = None
+    latest_rgb_by_role: Dict[str, np.ndarray] = field(default_factory=dict)
     latest_role: str = "phone_ultrawide"
     observations: Dict[str, CameraObservation] = field(default_factory=dict)
     obs_ring: Deque[CameraObservation] = field(default_factory=lambda: deque(maxlen=16))
@@ -310,6 +311,14 @@ class PhoneMultiNodeHub:
             for n in self._nodes.values():
                 if n.mount == mount and n.latest_rgb is not None:
                     return n.latest_rgb, n.node_id
+        return None, None
+
+    def get_rgb_by_role(self, role: str) -> Tuple[Optional[np.ndarray], Optional[str]]:
+        with self._lock:
+            for n in self._nodes.values():
+                rgb = n.latest_rgb_by_role.get(role)
+                if rgb is not None:
+                    return rgb, n.node_id
         return None, None
 
     def get_latest_phone_rgb(self) -> Optional[np.ndarray]:
@@ -775,6 +784,8 @@ class PhoneMultiNodeHub:
                 node.latest_role = obs.role
             if rgb is not None:
                 node.latest_rgb = rgb
+                role_key = obs.role if obs is not None else ("desk_phone" if node.mount == "desk" else node.latest_role)
+                node.latest_rgb_by_role[role_key] = rgb
             node.last_rx_t = now_s
 
     # -------------------- Backwards-Compatible Inbound Listeners (:8768 TCP + :8767 UDP) --------------------

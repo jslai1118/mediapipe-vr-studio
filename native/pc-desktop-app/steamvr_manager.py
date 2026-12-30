@@ -540,6 +540,9 @@ def install_or_repair_steamvr_driver() -> Tuple[bool, str]:
         except Exception:
             j = {}
         j.setdefault("steamvr", {})["activateMultipleDrivers"] = True
+        pwr = j.setdefault("power", {})
+        pwr["pauseCompositorOnStandby"] = False
+        pwr["turnOffScreensTimeout"] = 3600
         drv_sec = j.setdefault("driver_mediapipe_vr", {})
         drv_sec["enable"] = True
         drv_sec["blocked_by_safe_mode"] = False

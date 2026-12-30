@@ -475,7 +475,7 @@ class MediaPipeVRDriverProvider final : public vr::IServerTrackedDeviceProvider 
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
-        DriverLog("Initializing MediaPipeVR SteamVR Driver v2.0.0 (Bare-Hand 31-bone + 7 FBT Multi-Node)");
+        DriverLog("Initializing MediaPipeVR SteamVR Driver v2.1.0 (Bare-Hand 31-bone + 7 FBT Multi-Node)");
 
         m_leftHand = std::make_unique<SkeletalHandDevice>(false);
         m_rightHand = std::make_unique<SkeletalHandDevice>(true);
